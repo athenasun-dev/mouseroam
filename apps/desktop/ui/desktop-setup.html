@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>MouseRoam</title>
+    <link rel="icon" type="image/png" href="/mo.png">
+    <link rel="stylesheet" href="/status.css">
+    <script type="module" src="/desktop-setup.mjs"></script>
+  </head>
+  <body>
+    <main hidden class="window" aria-labelledby="setup-title">
+      <header class="toolbar"><img src="/mo.png" alt="" width="52"><h1>MouseRoam</h1></header>
+      <section class="workspace setup">
+        <header class="focus-header">
+          <h2 id="setup-title">连接局域网设备</h2>
+          <p id="setup-message" role="status"></p>
+        </header>
+        <label class="language">语言 <select id="language"></select></label>
+        <p id="language-note" class="supporting-copy" role="status" hidden></p>
+        <form id="setup-form" hidden>
+          <fieldset>
+            <legend>配对后双方可共享键鼠。下一步可核对剪贴板共享范围。</legend>
+            <label><input type="radio" name="role" value="host" checked> 在这台电脑显示连接码</label>
+            <label><input type="radio" name="role" value="guest"> 输入另一台电脑的连接码</label>
+          </fieldset>
+          <div id="setup-network">
+            <label for="setup-address">本机局域网 IPv4</label>
+            <select name="address" id="setup-address"></select>
+          </div>
+          <button type="submit">继续配对</button>
+        </form>
+        <details id="spaces" hidden>
+          <summary>屏幕布局 · 工作空间</summary>
+          <small></small>
+          <div><select aria-label="选择工作空间"></select><button type="button" data-action="select">切换</button></div>
+          <p data-feedback role="status"></p>
+        </details>
+        <details id="general">
+          <summary>常规设置</summary>
+          <div id="login-setting">
+            <label for="login-item">开机自动启动</label>
+            <input id="login-item" role="switch" type="checkbox" aria-describedby="login-note login-state" disabled hidden>
+            <p id="login-note" class="supporting-copy">登录这台电脑后，MouseRoam 会在后台连接已配对的设备，不打开主窗口。</p>
+            <p id="login-state" class="supporting-copy" role="status">正在读取状态</p>
+            <div id="login-actions" hidden>
+              <button id="login-replace" type="button" hidden>改用当前版本</button>
+              <button id="login-remove" type="button" hidden>取消自动启动</button>
+              <button id="login-retry" type="button" hidden>重试</button>
+            </div>
+          </div>
+        </details>
+        <details class="setup-about">
+          <summary>关于 MouseRoam</summary>
+          <p>版本 <span data-app-version>v2.1.0-rc.7</span></p>
+        </details>
+      </section>
+    </main>
+  </body>
+</html>

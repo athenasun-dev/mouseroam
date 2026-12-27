@@ -1,0 +1,52 @@
+# Local dependencies and build output
+node_modules/
+target/
+/prototypes/dual-device-native/build/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+Thumbs.db
+
+# User settings, pairing and local credentials
+.npmrc
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+settings.json
+settings.json.*
+host.json
+guest.json
+
+# Private review material, historical archives and official artwork
+/open-source-review/
+/MouseRoam-v*-source.zip
+/brand/
+/apps/desktop/design-qa.md
+/apps/desktop/installer-msix.py
+/prototypes/cursor-locator/
+/prototypes/drop-feedback/
+
+# Local planning documents, internal release history and separate site
+/AGENTS.md
+/CHANGELOG.md
+/PRD-*.md
+/技术方案调研-*.md
+/website-planning/
+/apps/website/
+
+# Only the six desktop build inputs are reviewed in this prototype.
+/prototypes/dual-device-native/**
+!/prototypes/dual-device-native/macos/
+!/prototypes/dual-device-native/macos/Input.swift
+!/prototypes/dual-device-native/macos/EdgeGeometry.swift
+!/prototypes/dual-device-native/macos/FinderPaste.swift
+!/prototypes/dual-device-native/windows/
+!/prototypes/dual-device-native/windows/Input.cpp
+!/prototypes/dual-device-native/windows/EdgeGeometry.hpp
+!/prototypes/dual-device-native/relay/
+!/prototypes/dual-device-native/relay/peer.mjs
