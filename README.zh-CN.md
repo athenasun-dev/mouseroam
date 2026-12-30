@@ -2,7 +2,7 @@
 
 **在可信局域网内，用同一套键鼠操作 Mac 和 Windows 电脑。两台电脑各用自己的屏幕。**
 
-[English](README.md) · **仅开放源码，暂无公开安装包。** [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
+[English](README.md) · **[下载 Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
 
 *动画示意｜在 Mac 上复制时间，移到 Windows 粘贴，用同一把键盘接着输入。桌宠 Mo 会切换到你正在操作的电脑。*
 
@@ -14,13 +14,13 @@
 
 ## 使用前须知
 
-当前开发构建面向 Apple 芯片的 Mac（macOS 13.5 及以上，应用临时签名、未经 Apple 公证）和 Windows x64（EXE 未签名，主窗口需 WebView2 运行时）。**来源不明、校验不符或系统拦截时请停止。** 保持安全设置与文件权限原样。
+本次 Beta面向 Apple 芯片的 Mac（macOS 13.5 及以上，应用临时签名、未经 Apple 公证）和 Windows x64（EXE 未签名，主窗口需 WebView2 运行时）。**来源不明、缺件、文件损坏、摘要不符、出现威胁告警或策略禁止时请停止。** 保持安全设置与文件权限原样。
 
-请认准 **@athenasun-dev** 维护的 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam)。MouseRoam 与另一个独立项目 **Mouse Roam** 无关联。请通过上方官网核对下载状态，请勿按名称搜索安装包。
+请认准 **@athenasun-dev** 维护的 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam)。MouseRoam 与另一个独立项目 **Mouse Roam** 无关联。请使用上方发布页，不要按名称搜索安装包。
 
 文字、图片和文件都可以跨电脑复制粘贴。[构建说明](BUILDING.md) · [隐私说明](PRIVACY.md) · [参与贡献](CONTRIBUTING.md)
 
-> **开发版源码 `2.2.0-dev.11`**　源码树不含安装包。自研部分使用 MPL-2.0。
+> **Beta `2.2.0-dev.11`** · [对应构建源码](https://github.com/athenasun-dev/mouseroam/tree/cae87c9b5ffffd37be917e100fec64e7206f44a5) · 自研部分使用 MPL-2.0。Beta 应用图标为蓝底双屏和白色指针，官网黑猫是品牌标志。图标仅辅助辨认，仍须核验来源和摘要。
 
 ## 从一张双机办公桌开始
 
@@ -35,12 +35,12 @@
 
 ## 第一次连接
 
-每台电脑都由本人用同一系统账户安装和运行。未验证管理员代装、跨账户或多人共用。 在可信局域网里使用两台自己能管理的电脑。当前测试目标是 **Apple 芯片的 Mac 和 Windows x64**。已检查 Windows 交叉构建和本机模拟，真实 Windows 运行、睡眠恢复及多机性能仍需实测。
+每台电脑都请用本人的同一系统账户安装和运行。维护者在一台 Mac 和一台 Windows 电脑上验证了安装、配对、双向键鼠、剪贴板、文件传输和退出。未记录系统版本，首次下载提示、跨账户安装、睡眠恢复和多机性能仍需进一步验证。
 
-1. **核对安装来源。** 源码 ZIP 需按[构建说明](BUILDING.md)编译。以下安装器步骤供以后核对，等 [mouseroam.com/zh-cn/download/](https://mouseroam.com/zh-cn/download/) 指向 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam) 对应版本后再使用。把 `FILE` 换成实际路径。Mac 终端用 `shasum -a 256 "FILE"`，Windows PowerShell 用 `Get-FileHash -Algorithm SHA256 "FILE"`。完整 SHA-256 必须与对应发布页和 `SHA256SUMS` 一致。校验不符或系统拦截时请停止。
-   - **Mac**　打开 DMG，把 MouseRoam 拖入「应用程序」。推出镜像，从「应用程序」打开。
-   - **Windows**　运行 `MouseRoam-Setup.exe`，按当前用户安装，建议使用默认目录，从开始菜单打开。
-   - **核对版本状态**　Mac 开发版应用临时签名，未经公证。Windows 开发版安装器未签名。源码压缩包仅用于构建。安装受到系统拦截时请停止，勿尝试换包绕过。
+1. **核对来源和文件。** 在本仓库的 [v2.2.0-dev.11 发布页](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)下载本机安装器、`SHA256SUMS` 和 `MouseRoam-Third-Party.zip`。请保留声明与源码包。进入下载目录，将安装器和第三方包的完整 SHA-256 与发布页表格和校验清单的同名行逐一比对。摘要匹配只说明文件一致。自行编译请看[构建说明](BUILDING.md)。
+   - **Mac** · 运行 `shasum -a 256 MouseRoam.dmg MouseRoam-Third-Party.zip`。打开 DMG，将 MouseRoam 拖到「应用程序」，推出映像，从「应用程序」打开。仅提示开发者无法验证或 Apple 无法检查时，在「系统设置 → 隐私与安全性」核对对应项目。确认信任已校验的文件，且系统提供[「仍要打开」](https://support.apple.com/zh-cn/102445)时，才可选择并再次确认。系统会记住针对此应用的例外。
+   - **Windows x64** · 在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 -Path .\MouseRoam-Setup.exe,.\MouseRoam-Third-Party.zip`。打开 EXE。仅出现 [SmartScreen 信誉提醒](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)时，点「更多信息」核对。确认信任已校验的文件且系统提供「仍要运行」时才可自行选择。按当前用户安装，从开始菜单打开。
+   - **请停止**　系统没有确认选项、出现安全威胁或损坏提示、智能应用控制拦截、单位禁止或拿不准时，请停止，不要关闭防护。
 2. **检查运行条件。** 在 Mac 上从「应用程序」打开已安装的 MouseRoam，按应用提示检查「输入监控」和「辅助功能」。确认权限卡片对应当前安装的 MouseRoam。身份不符时请停止，无需寻找内部程序。Windows 主窗口依赖 WebView2 Runtime。
 3. **选择两端角色。** 首次试用建议在两端使用独立测试账户，先清除两端剪贴板里的敏感内容。直接使用默认工作空间即可。第一台选「在这台电脑显示连接码」，选择两台电脑所在局域网的本机 IPv4 地址。第二台选「输入另一台电脑的连接码」。两端都点「继续配对」。
 4. **输入连接码前核对共享。** 在两端点「调整共享范围」，核对共享类型、收发方向和接收设备，关闭不需要的选项。默认空间初始开启文字、图片和文件剪贴板共享。即使指针没有移过去，获准的在线设备也可能收到剪贴板内容。另建空间时这几项初始关闭。

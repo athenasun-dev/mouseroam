@@ -2,7 +2,7 @@
 
 **Share one mouse and keyboard between a Mac and a Windows PC on a trusted local network. Each computer keeps its own screen.**
 
-[简体中文](README.zh-CN.md) · **Source only. No public installer.** [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
+[简体中文](README.zh-CN.md) · **[Download Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
 
 *Illustration · Copy a time on your Mac, move to Windows, and paste. Keep typing on the same keyboard. Mo, the desktop cat, switches computers with you.*
 
@@ -14,13 +14,13 @@ Mo’s black cat skin and renderer are adapted from [KuroCat](https://github.com
 
 ## Before you start
 
-The current development build targets Apple silicon Macs with macOS 13.5 or later (ad hoc signature, no Apple notarization) and Windows x64 PCs (unsigned EXE, WebView2 Runtime required). **Stop if the source is unclear, a hash differs or your system blocks the app.** Keep security settings and file permissions unchanged.
+This Beta targets Apple silicon Macs with macOS 13.5 or later (ad hoc signature, no Apple notarization) and Windows x64 PCs (unsigned EXE, WebView2 Runtime required). **Stop if the source is unclear, a file is missing or damaged, hashes differ, a threat is reported or policy forbids the app.** Keep system protection and file permissions unchanged.
 
-Use [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam), maintained by **@athenasun-dev**. MouseRoam is unrelated to the separate project **Mouse Roam**. Check the official download status above. Do not search for an installer by name.
+Use [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam), maintained by **@athenasun-dev**. MouseRoam is unrelated to the separate project **Mouse Roam**. Use the release linked above. Do not search for an installer by name.
 
 Share text, images or files between the two computers. [Build from source](BUILDING.md) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
 
-> **Development source `2.2.0-dev.11`** · This checkout contains source only. Original project code uses MPL-2.0.
+> **Beta `2.2.0-dev.11`** · [Build source](https://github.com/athenasun-dev/mouseroam/tree/cae87c9b5ffffd37be917e100fec64e7206f44a5) · Original project code uses MPL-2.0. Look for two screens and a white pointer on the blue Beta app icon. The black cat is the website logo. Verify the source and hashes, too.
 
 ## Try it at a two-computer desk
 
@@ -35,12 +35,12 @@ Imagine your Mac is on the left and your Windows PC on the right. You can type o
 
 ## Set up a test pair
 
-Install and run as the same user on each computer. Shared installations and installation for other users are untested. Use two machines you control on a trusted network. The current test targets are **Apple silicon Macs** and **Windows x64**. A Windows cross-build and local simulations have been checked. Real Windows operation, sleep recovery and multi-machine performance still need hardware validation.
+Install and run as the same user on each computer. The maintainer tested installation, pairing, two-way mouse and keyboard control, clipboard sharing, file transfer and quitting on a Mac and a Windows PC. Exact OS versions were not recorded. First-download prompts, cross-account installation, sleep recovery and performance with more devices may vary and have not been verified across systems.
 
-1. **Check the source.** Build this checkout with the [build guide](BUILDING.md). The installer steps below describe checks for a future test release. Wait until [mouseroam.com/download/](https://mouseroam.com/download/) links to the matching version in [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam). Compare the full SHA-256 value with the matching release and its `SHA256SUMS`. Use `shasum -a 256 "FILE"` in Terminal or `Get-FileHash -Algorithm SHA256 "FILE"` in PowerShell. Replace `FILE` with the actual path. Stop if any value differs or installation is blocked.
-   - **Mac** · Drag MouseRoam from the DMG to Applications. Eject the image and launch the app from Applications.
-   - **Windows** · Run `MouseRoam-Setup.exe` for your account. Use the suggested folder and open MouseRoam from Start.
-   - **Check the build.** The Mac development app uses an ad hoc signature and has not been notarized. The Windows development installer is unsigned. An archive of source code is for building the app. It cannot replace an installer blocked by the operating system.
+1. **Verify the files.** Use the [v2.2.0-dev.11 release](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11) in this repository. Download your installer, `SHA256SUMS` and `MouseRoam-Third-Party.zip`. Keep the ZIP for notices and source. In the download folder, compare the full SHA-256 hashes with both the release table and the matching file names in the checksum list. A match only verifies file integrity. To build from source, see the [build guide](BUILDING.md).
+   - **Mac** · `shasum -a 256 MouseRoam.dmg MouseRoam-Third-Party.zip`. Open the DMG, drag MouseRoam into Applications, eject the image and open that copy. For an unverified developer or an item Apple cannot check, verify the exact item in **System Settings → Privacy & Security**. Only for a verified file you trust, select [Open Anyway](https://support.apple.com/en-us/102445) if offered, then confirm. macOS saves the exception for this app.
+   - **Windows x64** · In PowerShell, run `Get-FileHash -Algorithm SHA256 -Path .\MouseRoam-Setup.exe,.\MouseRoam-Third-Party.zip`. Open the EXE. For a [SmartScreen reputation warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) alone, check **More info**. Select **Run anyway** only if offered and you trust the verified file. Install for your account and open MouseRoam from Start.
+   - **Stop** if there is no confirmation option, a security threat or damage is reported, Smart App Control blocks the app, your organization prohibits it or you are unsure. Do not disable protections.
 2. **Check prerequisites.** On macOS, open the installed MouseRoam app from Applications. Follow its prompts for Input Monitoring and Accessibility. Confirm that the permission card refers to that copy of MouseRoam. If the identity differs, stop. You do not need to locate an internal executable. The Windows main window needs the WebView2 Runtime.
 3. **Choose roles.** Use a clean test account on each computer and clear sensitive content from both clipboards first. The default workspace is ready to use. On one computer, select **Show a code on this computer** and choose its IPv4 address on the shared local network. On the other, select **Enter the other computer’s code**. Select **Continue pairing** on both.
 4. **Review sharing before entering the code.** Open **Manage sharing** on both computers. Check what each computer can send or receive and who can receive it. Turn off anything you do not need. The default workspace starts with text, image and file sharing enabled. Authorized online devices can receive clipboard content even when the pointer stays on your computer. Additional workspaces start with these categories off.
