@@ -4,11 +4,13 @@
 
 [简体中文](README.zh-CN.md) · **[Download Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
 
-*Website demo · Copy the sunset time on Windows and paste it into Weekend plans on your Mac. Mo, the desktop cat, switches computers with you.*
+**dev.12 feature preview** · The public source code and Beta download are both dev.11. In that version, only a ring highlights the pointer when it crosses screens.
 
-![The pointer moves from Mac to Windows to copy “Sat 6:42 PM” and returns to paste it on the Mac. A ring highlights the pointer on each crossing. Mo waves from the corner after the paste.](MouseRoam-demo-en.gif)
+*dev.12 demo · Copy the sunset time on Windows and paste it into Weekend plans on your Mac. Mo briefly follows the pointer when you cross screens without dragging.*
 
-Both computers have mouse and keyboard sharing, Free control, text sharing and Mo enabled. A ring marks where the pointer lands. The Copy and Paste buttons and Mo’s wave are part of the website demo.
+![dev.12 preview. The pointer moves to Windows to copy “Sat 6:42 PM” and returns to the Mac to paste it. A small black cat follows the pointer briefly on each crossing. Mo also sits in the corner of the active screen.](MouseRoam-pointer-en.gif)
+
+Both computers have mouse and keyboard sharing, Free control, text sharing, the desktop pet and the cursor locator enabled. The desktop pet switches to the active computer. Mo follows the pointer for about 1.2 seconds or until you click. This cue stays hidden while you drag a file. The demo enlarges the cue and adds buttons and a wave.
 
 **Try it in your browser** · [Drag a photo to a Mac](https://mouseroam.com/guides/transfer-files/) · [Copy a PDF and paste it into a chat](https://mouseroam.com/guides/transfer-files/#attachments) · [Flip Mo’s badge and pick a cat](https://mouseroam.com/mo/)
 

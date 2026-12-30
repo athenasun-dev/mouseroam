@@ -4,11 +4,13 @@
 
 [English](README.md) · **[下载 Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
 
-*官网交互示意｜在 Windows 复制日落时间，回到 Mac，把它粘贴进周末计划。桌宠 Mo 会切换到你正在操作的电脑。*
+**dev.12 功能预览** · 当前公开的源码和可下载的 Beta 都是 dev.11，跨屏时仅用光圈提示指针位置。
 
-![指针从 Mac 移到 Windows，复制「周六 18:42」，再回到 Mac 粘贴。两次切屏都有光圈提示，右下角的黑猫 Mo 在粘贴成功后挥爪。](MouseRoam-demo-zh-CN.gif)
+*dev.12 演示｜在 Windows 复制日落时间，回到 Mac 粘贴进「周末计划」。空手跨屏时，Mo 会在指针旁跟一小段。*
 
-两台电脑都开启了键鼠共享、自由控制、文字共享和桌宠。光圈标出指针落点。复制、粘贴按钮和 Mo 挥爪是官网演示效果。
+![dev.12 预览。指针移到 Windows 复制「周六 18:42」，再回到 Mac 粘贴。每次越过屏幕边缘，指针旁都会短暂出现一只跟着移动的小黑猫。常驻 Mo 留在当前屏幕右下角。](MouseRoam-pointer-zh-CN.gif)
+
+演示中，两台电脑都开启了键鼠共享、自由控制、文字共享、桌宠和「跨屏找鼠标」。常驻 Mo 随当前操作的电脑切换。指针旁的 Mo 通常跟随约 1.2 秒，点击即收起，拖文件时不出现。图中放大了定位提示，按钮和挥爪仅作演示。
 
 **在官网试一试**　[拖照片到 Mac](https://mouseroam.com/zh-cn/guides/transfer-files/) · [复制 PDF，粘贴到聊天框](https://mouseroam.com/zh-cn/guides/transfer-files/#attachments) · [翻翻 Mo 的工牌，换只猫值班](https://mouseroam.com/zh-cn/mo/)
 
