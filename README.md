@@ -2,15 +2,23 @@
 
 **Share one mouse and keyboard between a Mac and a Windows PC on a trusted local network. Each computer keeps its own screen.**
 
-Official website [mouseroam.com](https://mouseroam.com/) · Maintainer **@athenasun-dev** · Repository [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam). MouseRoam is unrelated to the separate project **Mouse Roam**.
+[简体中文](README.zh-CN.md) · **Source only. No public installer.** [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
 
-**The source code is public. No public installer is available.** Check [mouseroam.com/download/](https://mouseroam.com/download/) for official download status. Do not search for an installer by name.
+*Illustration · Copy a time on your Mac, move to Windows, and paste. Keep typing on the same keyboard. Mo, the desktop cat, switches computers with you.*
+
+![Mo sits at a keyboard on the Mac. After 06:30 is copied, the pointer crosses to Windows and a ring highlights it. Mo reappears below the editor. The user pastes 06:30 and types -07:00.](MouseRoam-demo.gif)
+
+Both computers have mouse and keyboard sharing, Free control, text sharing and the desktop pet enabled. A ring on Windows marks where the pointer lands. The animation does not show actual transfer times.
+
+Mo’s black cat skin and renderer are adapted from [KuroCat](https://github.com/chanke17/KuroCat/tree/d9f4dfb65920889ba047cc7ca4255c7da6b105df), © 2026 chanke17, under the [MIT License](licenses/KuroCat-LICENSE.txt).
+
+## Before you start
 
 The current development build targets Apple silicon Macs with macOS 13.5 or later (ad hoc signature, no Apple notarization) and Windows x64 PCs (unsigned EXE, WebView2 Runtime required). **Stop if the source is unclear, a hash differs or your system blocks the app.** Keep security settings and file permissions unchanged.
 
-Slide past a screen edge to move the pointer and keyboard focus together. Copy text, images or files between computers on your local network. Mo, the optional desktop cat, stays on the active computer. In this build, a ring highlights the pointer after a crossing. No cat follows the pointer.
+Use [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam), maintained by **@athenasun-dev**. MouseRoam is unrelated to the separate project **Mouse Roam**. Check the official download status above. Do not search for an installer by name.
 
-[简体中文](README.zh-CN.md) · [Build from source](BUILDING.md) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
+Share text, images or files between the two computers. [Build from source](BUILDING.md) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
 
 > **Development source `2.2.0-dev.11`** · This checkout contains source only. Original project code uses MPL-2.0.
 
@@ -34,9 +42,10 @@ Install and run as the same user on each computer. Shared installations and inst
    - **Windows** · Run `MouseRoam-Setup.exe` for your account. Use the suggested folder and open MouseRoam from Start.
    - **Check the build.** The Mac development app uses an ad hoc signature and has not been notarized. The Windows development installer is unsigned. An archive of source code is for building the app. It cannot replace an installer blocked by the operating system.
 2. **Check prerequisites.** On macOS, open the installed MouseRoam app from Applications. Follow its prompts for Input Monitoring and Accessibility. Confirm that the permission card refers to that copy of MouseRoam. If the identity differs, stop. You do not need to locate an internal executable. The Windows main window needs the WebView2 Runtime.
-3. **Review sharing before pairing.** Read the sharing summary on both computers. Choose **Manage sharing** to turn off anything you do not need. Confirm content types, directions and recipients. The default workspace starts with text, image and file clipboard categories enabled. Eligible devices can share once paired and permitted. Additional workspaces start with these categories off. Use a clean test account and clipboard for the first connection.
-4. **Pair locally.** Choose **Show a code on this computer** on one device. Choose **Enter the other computer’s code** on the other. Enter the local address and six-digit code shown on the first. Keep the code private. A separate workspace is optional.
-5. **Check both directions.** Confirm the layout. Move the pointer across and back, then type a harmless word in an empty document. Check that only the intended computer receives it. Try a file only after confirming the recipient.
+3. **Choose roles.** Use a clean test account on each computer and clear sensitive content from both clipboards first. The default workspace is ready to use. On one computer, select **Show a code on this computer** and choose its IPv4 address on the shared local network. On the other, select **Enter the other computer’s code**. Select **Continue pairing** on both.
+4. **Review sharing before entering the code.** Open **Manage sharing** on both computers. Check what each computer can send or receive and who can receive it. Turn off anything you do not need. The default workspace starts with text, image and file sharing enabled. Authorized online devices can receive clipboard content even when the pointer stays on your computer. Additional workspaces start with these categories off.
+5. **Connect.** Keep the code window open. In MouseRoam on the second computer, enter the local IP address and six-digit code shown on the first, then select **Connect**. Keep the code private. Check that each computer shows the expected device.
+6. **Check both directions.** Confirm the layout. Move the pointer across and back, then type a harmless word in an empty document. Check that only the intended computer receives it. Try a file only after confirming the recipient.
 
 ## Everyday use
 
