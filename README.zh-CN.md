@@ -2,19 +2,21 @@
 
 **在可信局域网内，用同一套键鼠操作 Mac 和 Windows 电脑。两台电脑各用自己的屏幕。**
 
-[English](README.md) · **[下载 Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
+[English](README.md) · **[下载 Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
 
-*动画示意｜在 Mac 上复制时间，移到 Windows 粘贴，用同一把键盘接着输入。桌宠 Mo 会切换到你正在操作的电脑。*
+*官网交互示意｜在 Windows 复制日落时间，回到 Mac，把它粘贴进周末计划。桌宠 Mo 会切换到你正在操作的电脑。*
 
-![Mac 上的黑猫 Mo 在敲键盘。复制 06:30 后，指针越过右边缘，在 Windows 上亮起光圈。Mo 出现在右屏下方。粘贴 06:30，再输入 -07:00。](MouseRoam-demo.gif)
+![指针从 Mac 移到 Windows，复制「周六 18:42」，再回到 Mac 粘贴。两次切屏都有光圈提示，右下角的黑猫 Mo 在粘贴成功后挥爪。](MouseRoam-demo-zh-CN.gif)
 
-两台电脑都已开启键鼠共享、自由控制、文字共享和桌宠。Windows 上的光圈标出指针落点。动画节奏不代表实际用时。
+两台电脑都开启了键鼠共享、自由控制、文字共享和桌宠。光圈标出指针落点。复制、粘贴按钮和 Mo 挥爪是官网演示效果。
 
-桌宠 Mo 的黑猫皮肤与渲染器改编自 [KuroCat](https://github.com/chanke17/KuroCat/tree/d9f4dfb65920889ba047cc7ca4255c7da6b105df)，© 2026 chanke17，见 [MIT 许可](licenses/KuroCat-LICENSE.txt)。
+**在官网试一试**　[拖照片到 Mac](https://mouseroam.com/zh-cn/guides/transfer-files/) · [复制 PDF，粘贴到聊天框](https://mouseroam.com/zh-cn/guides/transfer-files/#attachments) · [翻翻 Mo 的工牌，换只猫值班](https://mouseroam.com/zh-cn/mo/)
+
+桌宠 Mo 的黑猫皮肤和渲染器改编自 [KuroCat](https://github.com/chanke17/KuroCat/tree/d9f4dfb65920889ba047cc7ca4255c7da6b105df)，© 2026 chanke17，见 [MIT 许可](licenses/KuroCat-LICENSE.txt)。
 
 ## 使用前须知
 
-本次 Beta面向 Apple 芯片的 Mac（macOS 13.5 及以上，应用临时签名、未经 Apple 公证）和 Windows x64（EXE 未签名，主窗口需 WebView2 运行时）。**来源不明、缺件、文件损坏、摘要不符、出现威胁告警或策略禁止时请停止。** 保持安全设置与文件权限原样。
+本次 Beta 面向 Apple 芯片的 Mac（macOS 13.5 及以上，应用临时签名、未经 Apple 公证）和 Windows x64（EXE 未签名，主窗口需 WebView2 运行时）。**来源不明、缺件、文件损坏、摘要不符、出现威胁告警或策略禁止时请停止。** 保持安全设置与文件权限原样。
 
 请认准 **@athenasun-dev** 维护的 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam)。MouseRoam 与另一个独立项目 **Mouse Roam** 无关联。请使用上方发布页，不要按名称搜索安装包。
 

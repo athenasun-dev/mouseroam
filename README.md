@@ -2,13 +2,15 @@
 
 **Share one mouse and keyboard between a Mac and a Windows PC on a trusted local network. Each computer keeps its own screen.**
 
-[简体中文](README.zh-CN.md) · **[Download Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
+[简体中文](README.zh-CN.md) · **[Download Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
 
-*Illustration · Copy a time on your Mac, move to Windows, and paste. Keep typing on the same keyboard. Mo, the desktop cat, switches computers with you.*
+*Website demo · Copy the sunset time on Windows and paste it into Weekend plans on your Mac. Mo, the desktop cat, switches computers with you.*
 
-![Mo sits at a keyboard on the Mac. After 06:30 is copied, the pointer crosses to Windows and a ring highlights it. Mo reappears below the editor. The user pastes 06:30 and types -07:00.](MouseRoam-demo.gif)
+![The pointer moves from Mac to Windows to copy “Sat 6:42 PM” and returns to paste it on the Mac. A ring highlights the pointer on each crossing. Mo waves from the corner after the paste.](MouseRoam-demo-en.gif)
 
-Both computers have mouse and keyboard sharing, Free control, text sharing and the desktop pet enabled. A ring on Windows marks where the pointer lands. The animation does not show actual transfer times.
+Both computers have mouse and keyboard sharing, Free control, text sharing and Mo enabled. A ring marks where the pointer lands. The Copy and Paste buttons and Mo’s wave are part of the website demo.
+
+**Try it in your browser** · [Drag a photo to a Mac](https://mouseroam.com/guides/transfer-files/) · [Copy a PDF and paste it into a chat](https://mouseroam.com/guides/transfer-files/#attachments) · [Flip Mo’s badge and pick a cat](https://mouseroam.com/mo/)
 
 Mo’s black cat skin and renderer are adapted from [KuroCat](https://github.com/chanke17/KuroCat/tree/d9f4dfb65920889ba047cc7ca4255c7da6b105df), © 2026 chanke17, under the [MIT License](licenses/KuroCat-LICENSE.txt).
 
