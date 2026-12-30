@@ -1,12 +1,18 @@
 # MouseRoam
 
-**Share one mouse and keyboard between Mac and Windows.**
+**Share one mouse and keyboard between a Mac and a Windows PC on a trusted local network. Each computer keeps its own screen.**
+
+Official website [mouseroam.com](https://mouseroam.com/) · Maintainer **@athenasun-dev** · Repository [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam). MouseRoam is unrelated to the separate project **Mouse Roam**.
+
+**The source code is public. No public installer is available.** Check [mouseroam.com/download/](https://mouseroam.com/download/) for official download status. Do not search for an installer by name.
+
+The current development build targets Apple silicon Macs with macOS 13.5 or later (ad hoc signature, no Apple notarization) and Windows x64 PCs (unsigned EXE, WebView2 Runtime required). **Stop if the source is unclear, a hash differs or your system blocks the app.** Keep security settings and file permissions unchanged.
 
 Slide past a screen edge to move the pointer and keyboard focus together. Copy text, images or files between computers on your local network. Mo, the optional desktop cat, stays on the active computer. In this build, a ring highlights the pointer after a crossing. No cat follows the pointer.
 
 [简体中文](README.zh-CN.md) · [Build from source](BUILDING.md) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
 
-> **Development source `2.2.0-dev.11`** · Targets Apple silicon Macs and Windows x64 PCs. This checkout contains source only. Installation and two-computer use of the build from this source still need verification. Original project code uses MPL-2.0.
+> **Development source `2.2.0-dev.11`** · This checkout contains source only. Original project code uses MPL-2.0.
 
 ## Try it at a two-computer desk
 
@@ -21,13 +27,13 @@ Imagine your Mac is on the left and your Windows PC on the right. You can type o
 
 ## Set up a test pair
 
-Use two machines you control on a trusted network. The current test targets are **Apple silicon Macs** and **Windows x64**. A Windows cross-build and local simulations have been checked. Real Windows operation, sleep recovery and multi-machine performance still need hardware validation.
+Install and run as the same user on each computer. Shared installations and installation for other users are untested. Use two machines you control on a trusted network. The current test targets are **Apple silicon Macs** and **Windows x64**. A Windows cross-build and local simulations have been checked. Real Windows operation, sleep recovery and multi-machine performance still need hardware validation.
 
-1. **Check the source.** Build a source checkout with the [build guide](BUILDING.md). The steps below apply only to separately supplied matching test builds. Use the same approved test batch. Compare the SHA-256 value from your provider with `shasum -a 256 "FILE"` in Terminal or `Get-FileHash -Algorithm SHA256 "FILE"` in PowerShell. Substitute the actual file path. Stop if the source is unclear, a value differs or the system blocks installation. Keep system protections enabled.
+1. **Check the source.** Build this checkout with the [build guide](BUILDING.md). The installer steps below describe checks for a future test release. Wait until [mouseroam.com/download/](https://mouseroam.com/download/) links to the matching version in [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam). Compare the full SHA-256 value with the matching release and its `SHA256SUMS`. Use `shasum -a 256 "FILE"` in Terminal or `Get-FileHash -Algorithm SHA256 "FILE"` in PowerShell. Replace `FILE` with the actual path. Stop if any value differs or installation is blocked.
    - **Mac** · Drag MouseRoam from the DMG to Applications. Eject the image and launch the app from Applications.
    - **Windows** · Run `MouseRoam-Setup.exe` for your account. Use the suggested folder and open MouseRoam from Start.
    - **Check the build.** The Mac development app uses an ad hoc signature and has not been notarized. The Windows development installer is unsigned. An archive of source code is for building the app. It cannot replace an installer blocked by the operating system.
-2. **Check prerequisites.** On macOS, review the Input Monitoring and Accessibility prompts for MacInput. The Windows main window needs the WebView2 Runtime.
+2. **Check prerequisites.** On macOS, open the installed MouseRoam app from Applications. Follow its prompts for Input Monitoring and Accessibility. Confirm that the permission card refers to that copy of MouseRoam. If the identity differs, stop. You do not need to locate an internal executable. The Windows main window needs the WebView2 Runtime.
 3. **Review sharing before pairing.** Read the sharing summary on both computers. Choose **Manage sharing** to turn off anything you do not need. Confirm content types, directions and recipients. The default workspace starts with text, image and file clipboard categories enabled. Eligible devices can share once paired and permitted. Additional workspaces start with these categories off. Use a clean test account and clipboard for the first connection.
 4. **Pair locally.** Choose **Show a code on this computer** on one device. Choose **Enter the other computer’s code** on the other. Enter the local address and six-digit code shown on the first. Keep the code private. A separate workspace is optional.
 5. **Check both directions.** Confirm the layout. Move the pointer across and back, then type a harmless word in an empty document. Check that only the intended computer receives it. Try a file only after confirming the recipient.
@@ -55,7 +61,7 @@ Use two machines you control on a trusted network. The current test targets are 
 
 **Other display dark or locked?** An edge crossing can request a display wake. Wake sleeping computers locally. Unlock Windows locally. On a Mac, unlock locally by default. A separately enabled [Mac lock-screen option](PRIVACY.md#lock-screen-input) lets a trusted keyboard reach a locked session after local approval. Only type if you can verify the system prompt and focus. Then move back inside the edge and cross again.
 
-**Mac lost input access?** Stop switching and check Devices. Restore Input Monitoring and Accessibility for the installed MacInput, recheck, then quit and reopen if needed. Move away from the edge before testing both directions. Permission loss does not require pairing again. Only confirm a new pairing after verifying both devices when the app reports an unusable pairing.
+**Mac lost input access?** Stop switching and check Devices. Confirm that MouseRoam in Applications is the copy you are running, restore its Input Monitoring and Accessibility permissions, then recheck. Quit and reopen if needed. Move away from the edge before testing both directions. Permission loss does not require pairing again. Only confirm a new pairing after verifying both devices when the app reports an unusable pairing.
 
 - **Only one direction works** — Check Input Monitoring on the Mac if the pointer cannot leave it, and Accessibility if it arrives but cannot click or type. Switch to a regular window if Windows reports a restriction on an elevated app.
 

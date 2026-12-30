@@ -1,12 +1,18 @@
 # MouseRoam
 
-**一套键鼠，跨屏操作 Windows 和 Mac。**
+**在可信局域网内，用同一套键鼠操作 Mac 和 Windows 电脑。两台电脑各用自己的屏幕。**
+
+官网 [mouseroam.com](https://mouseroam.com/zh-cn/) · 维护者 **@athenasun-dev** · 源码仓库 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam)。MouseRoam 与另一个独立项目 **Mouse Roam** 无关联。
+
+**源码已公开，尚未提供公开安装包。** 只在 [mouseroam.com/zh-cn/download/](https://mouseroam.com/zh-cn/download/) 核对官方下载状态，请勿按名称搜索安装包。
+
+当前开发构建面向 Apple 芯片的 Mac（macOS 13.5 及以上，应用临时签名、未经 Apple 公证）和 Windows x64（EXE 未签名，主窗口需 WebView2 运行时）。**来源不明、校验不符或系统拦截时请停止。** 保持安全设置与文件权限原样。
 
 两台电脑连接同一局域网，把鼠标推过屏幕边缘，键盘焦点也跟过去。文字、图片和文件都可以跨电脑复制粘贴。常驻桌宠 Mo 会随当前操作的电脑切换，也可以关闭。本版跨屏时用光圈提示指针位置，指针旁没有跟随的小猫。
 
 [English](README.md) · [构建说明](BUILDING.md) · [隐私说明](PRIVACY.md) · [参与贡献](CONTRIBUTING.md)
 
-> **开发版源码 `2.2.0-dev.11`**　目标为 Apple 芯片 Mac 和 Windows x64。本源码树不含安装包。这份源码构建的应用仍待安装与双机验证。自研部分采用 MPL-2.0。
+> **开发版源码 `2.2.0-dev.11`**　源码树不含安装包。自研部分使用 MPL-2.0。
 
 ## 从一张双机办公桌开始
 
@@ -21,13 +27,13 @@
 
 ## 第一次连接
 
-在可信局域网里使用两台自己能管理的电脑。当前测试目标是 **Apple 芯片的 Mac 和 Windows x64**。已检查 Windows 交叉构建和本机模拟，真实 Windows 运行、睡眠恢复及多机性能仍需实测。
+每台电脑都由本人用同一系统账户安装和运行。未验证管理员代装、跨账户或多人共用。 在可信局域网里使用两台自己能管理的电脑。当前测试目标是 **Apple 芯片的 Mac 和 Windows x64**。已检查 Windows 交叉构建和本机模拟，真实 Windows 运行、睡眠恢复及多机性能仍需实测。
 
-1. **核对安装来源。** 源码 ZIP 需要先按[构建说明](BUILDING.md)编译。以下仅适用于另行取得的同批测试程序。用安装文件路径替换 `FILE`。Mac 终端用 `shasum -a 256 "FILE"`，Windows PowerShell 用 `Get-FileHash -Algorithm SHA256 "FILE"`。逐位比对提供方给出的 SHA-256。来源不明、校验不符或系统拦截时先停止，保留系统保护。
+1. **核对安装来源。** 源码 ZIP 需按[构建说明](BUILDING.md)编译。以下安装器步骤供以后核对，等 [mouseroam.com/zh-cn/download/](https://mouseroam.com/zh-cn/download/) 指向 [athenasun-dev/mouseroam](https://github.com/athenasun-dev/mouseroam) 对应版本后再使用。把 `FILE` 换成实际路径。Mac 终端用 `shasum -a 256 "FILE"`，Windows PowerShell 用 `Get-FileHash -Algorithm SHA256 "FILE"`。完整 SHA-256 必须与对应发布页和 `SHA256SUMS` 一致。校验不符或系统拦截时请停止。
    - **Mac**　打开 DMG，把 MouseRoam 拖入「应用程序」。推出镜像，从「应用程序」打开。
    - **Windows**　运行 `MouseRoam-Setup.exe`，按当前用户安装，建议使用默认目录，从开始菜单打开。
    - **核对版本状态**　Mac 开发版应用临时签名，未经公证。Windows 开发版安装器未签名。源码压缩包仅用于构建。安装受到系统拦截时请停止，勿尝试换包绕过。
-2. **检查运行条件。** 在 Mac 按提示检查 MacInput 的「输入监控」与「辅助功能」权限。Windows 主窗口依赖 WebView2 Runtime。
+2. **检查运行条件。** 在 Mac 上从「应用程序」打开已安装的 MouseRoam，按应用提示检查「输入监控」和「辅助功能」。确认权限卡片对应当前安装的 MouseRoam。身份不符时请停止，无需寻找内部程序。Windows 主窗口依赖 WebView2 Runtime。
 3. **配对前检查共享范围。** 两端都要核对共享类型、收发方向和接收范围。点「调整共享范围」关闭不需要的项目。默认空间的文字、图片、文件剪贴板初始开启，已配对且获得对应权限的设备可能互传。另建空间时这几项初始关闭。首次试用建议用独立测试账户，先确认剪贴板没有敏感内容。
 4. **本地配对。** 第一次使用直接选「在这台电脑显示连接码」。在另一端选「输入另一台电脑的连接码」，输入前者的局域网地址和六位码。无需先建工作空间，切勿公开连接码。
 5. **验证来回切换。** 确认屏幕位置，试着把指针推过去再移回来。在空白文档输入一段测试文字，确认只有目标电脑收到输入。核对接收设备后再试拖文件。
