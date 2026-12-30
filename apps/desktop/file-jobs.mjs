@@ -3,13 +3,37 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
-import { connectResumableFile, fileRecoveryWindow, listenResumableFile } from './file-channel.mjs';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { connectResumableFile, fileRecoveryWindow, fileWaitMs, listenResumableFile } from './file-channel.mjs';
 import { describeFolder } from './folder-transfer.mjs';
-import { receiveBytesNeeded, receiveCommittedFile, requireReceiveCapacity, validateFileDescriptor, validateFileOffer } from './file-receipt.mjs';
+import { maxArchiveBytes, receiveBytesNeeded, receiveCommittedFile, requireReceiveCapacity, validateFileDescriptor, validateFileOffer } from './file-receipt.mjs';
 
-const maxBytes = 1024 ** 3;
-const maxBatchFiles = 16;
-const maxBatchBytes = 4 * maxBytes;
+const maxBytes = Number.MAX_SAFE_INTEGER;
+const maxBatchFiles = 64;
+const maxBatchBytes = Number.MAX_SAFE_INTEGER;
+const metadataConcurrency = 4;
+
+function countPaths(paths, minimum) {
+  if (!Array.isArray(paths) || paths.length < minimum) throw new FileJobError('source');
+  if (paths.length > maxBatchFiles) throw new FileJobError('limit');
+}
+
+async function inspectItems(items, inspect) {
+  const result = [];
+  for (let i = 0; i < items.length; i += metadataConcurrency) {
+    result.push(...await Promise.all(items.slice(i, i + metadataConcurrency).map(inspect)));
+  }
+  return result;
+}
+
+function sumSizes(items) {
+  let sum = 0;
+  for (const { size } of items) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > maxBatchBytes - sum) throw new FileJobError('limit');
+    sum += size;
+  }
+  return sum;
+}
 const clipboardLifetime = 5 * 60 * 1000;
 const sourceReadTimeout = 15_000;
 const sourceReadBlock = 256 * 1024;
@@ -22,15 +46,17 @@ function matchesOffer(expected, offer, clipboardSelection) {
   return expected.name === offer.name && Boolean(expected.folder) === Boolean(offer.folder)
     && (clipboardSelection && deferredFolder(expected) ? offer.size >= 6 : expected.size === offer.size);
 }
-const reasons = new Set(['busy', 'offline', 'receive-disabled', 'destination', 'source', 'transfer', 'cancelled']);
+const reasons = new Set(['busy', 'offline', 'receive-disabled', 'destination', 'source', 'transfer', 'limit', 'cancelled']);
 const capacityReasons = new Set(['full', 'capacity-unknown']);
 
 // Keep the original rejection code for peers that predate capacity checks.
 function failureFields(reason) {
+  if (reason === 'limit') return { reason: 'source', detail: 'limit' };
   return capacityReasons.has(reason) ? { reason: 'destination', detail: reason } : { reason };
 }
 
 function failureReason(message) {
+  if (message.reason === 'source' && message.detail === 'limit') return 'limit';
   return message.reason === 'destination' && capacityReasons.has(message.detail) ? message.detail : message.reason;
 }
 
@@ -71,12 +97,18 @@ export class FileJobError extends Error {
 }
 
 export function createFileJobs({ role, pair, address, receiveDirectory, sendFrame, publish, nativeControl = () => {},
-  newerCopy = () => true, acceptCopy = () => true, allowHistorical = () => true,
-  allowFiles = () => true, clipboardEnabled = false, onClipboard = () => {}, allowClipboardSend = () => true, allowClipboardReceive = () => true }) {
+  newerCopy = () => true, acceptCopy = () => true, allowHistorical = () => true, onCopyFailure = () => {},
+  allowFiles = () => true, clipboardEnabled = false, onClipboard = () => {}, allowClipboardSend = () => true, allowClipboardReceive = () => true, relay }) {
   let online = false;
   let active;
   let drag;
+  // Kept outside the preview: relay selections, descriptors and frames must
+  // never inherit a local release point. A new preview starts without one.
+  let localRelease;
   let batch;
+  // Unmarked legacy offers can look like a new direct send. Remember only
+  // terminal incoming IDs for this peer, including across a brief reconnect.
+  const closedBatches = new Set();
   let clipboardAssembly;
   let recentResult;
   let retryableSend;
@@ -84,6 +116,87 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
   let nativeRetry;
   const clipboard = {};
   const safeToRetry = new Set(['busy', 'destination', 'receive-disabled', ...capacityReasons]);
+
+  // A user-confirmed selection has its own transfer state. Only the two
+  // endpoints that saw that selection can open this short-lived channel.
+  const lanes = new Map();
+  let epoch = 0, clipboardEpoch = 0;
+  if (relay) clipboard[relay.direction] = relay.selection;
+
+  function invalidateLanes(all = false) {
+    if (all || !allowFiles()) epoch++;
+    if (!clipboardEnabled || !allowClipboardReceive()) clipboardEpoch++;
+    for (const lane of lanes.values()) if (all || !lane.valid()) lane.close();
+  }
+
+  function openLane(id, kind, direction) {
+    const source = kind === 'drag' ? drag : clipboard[direction];
+    const generation = epoch, revision = clipboardEpoch;
+    const permitted = () => online && epoch === generation && allowFiles() &&
+      (kind === 'drag' || (clipboardEnabled && (direction === 'incoming'
+        ? revision === clipboardEpoch && allowClipboardReceive() : allowClipboardSend())));
+    if (relay || !['clipboard','drag'].includes(kind) || !permitted() || source?.id !== id ||
+        (kind === 'drag' && localRelease?.release === 'cancelled') ||
+        !source.descriptor || (kind === 'drag' && source.direction !== direction)) throw new FileJobError('source');
+    if (lanes.has(id) || [...lanes.values()].filter(item => item.direction === direction).length >= 10)
+      throw new FileJobError('busy');
+
+    const selection = { ...source, timer: undefined, saved: undefined, handoff: false };
+    if (source.files) selection.descriptor = { ...source.descriptor, count: source.files.length,
+      folder: source.files.some(item => item.folder) };
+    let accepted = direction === 'outgoing', closed = false, delivered = false, timer, confirm;
+    const handshake = new Promise(resolve => { confirm = resolve; });
+    const worker = createFileJobs({
+      role, pair, address, publish, sendFrame, clipboardEnabled: true,
+      allowFiles: permitted, relay: {direction, selection}
+    });
+    const lane = { direction, selection, worker,
+      valid: () => permitted() && (!closed || delivered),
+      ack() {
+        if (accepted || closed) return;
+        accepted = true;
+        clearTimeout(timer);
+        confirm(true);
+      },
+      async receive(target) {
+        if (!await handshake || closed || !permitted()) throw new FileJobError('offline');
+        return worker.pasteClipboard(id, target.pinned.path, target);
+      },
+      complete() { delivered = true; lane.close(); },
+      close(notify = true) {
+        if (closed) return;
+        closed = true;
+        clearTimeout(timer);
+        confirm(false);
+        lanes.delete(id);
+        worker.stop();
+        if (notify && online) send('relay-release', id);
+      },
+      route(message) {
+        if (!accepted || !permitted()) return;
+        const allowed = direction === 'outgoing' ? ['clipboard-paste','batch-stored','accept'] : ['offer'];
+        if (!allowed.includes(message.command) && !['ready','fail','batch-fail'].includes(message.command)) return;
+        if (message.command === 'clipboard-paste' && !worker.transferring() &&
+            [...lanes.values()].filter(other => other.direction === 'outgoing' && other.worker.transferring()).length >= 2) {
+          send('fail', message.id, {relay: id, reason: 'busy'});
+          return;
+        }
+        worker.onFrame('file ' + JSON.stringify(message));
+      }
+    };
+    lanes.set(id,lane);
+    worker.setOnline(true);
+    if (kind === 'drag') closePreview(source);
+    if (direction === 'incoming') {
+      timer = setTimeout(() => lane.close(), 5000).unref();
+      send('relay-open', id, {kind});
+    } else {
+      // Bound a remote reservation even if the other client never claims it.
+      timer = setInterval(() => { if (!worker.transferring()) lane.close(); }, 15 * 60_000).unref();
+      send('relay-ack', id);
+    }
+    return lane;
+  }
 
   function rememberRetry(id, state, reason, items) {
     if (nativeRetry?.id !== id || state !== 'failed') clearNativeRetry();
@@ -172,7 +285,8 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
   function holdClipboard(direction, selection) {
     clearClipboard(direction, direction === 'outgoing');
     clipboard[direction] = selection;
-    selection.timer = setTimeout(() => clearClipboard(direction, direction === 'outgoing'), clipboardLifetime).unref();
+    selection.timer = setTimeout(() => clearClipboard(direction, direction === 'outgoing'),
+      selection.failure ? 10_000 : clipboardLifetime).unref();
   }
 
   function announce(job, state, reason = null) {
@@ -185,8 +299,10 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       ? dirname(job.receipt.path) : undefined;
     const retry = rememberRetry(job.id, state, reason, job.directSend && !job.accepted && job.path && job.identity
       ? [{ path: job.path, identity: job.identity, folderIdentity: job.folderIdentity, sha256: job.offer?.sha256 }] : undefined);
-    publish({ id: job.id, direction: job.direction, state, reason, ...(job.offer?.name && {name:basename(job.offer.name)}), bytes: job.bytes ?? 0,
-      total: job.offer?.size ?? null, recovering: job === active && Boolean(job.recoverTimer),
+    const descriptor = job.offer ?? job.pasteDescriptor;
+    publish({ id: job.id, direction: job.direction, state, reason, ...(descriptor?.name && {name:basename(descriptor.name)}), bytes: job.bytes ?? 0,
+      ...(job.pasteDescriptor && {directPaste:!job.sealed, ...(descriptor.count && {fileCount:descriptor.count,filesCompleted:job.savedCount ?? 0})}),
+      total: descriptor?.size ?? null, recovering: job === active && Boolean(job.recoverTimer),
       ...(job.edgeDrag && {edgeDrag:true}),
       ...(job.sourceStall && { sourceStall: job.sourceStall }), ...retry }, location);
   }
@@ -196,6 +312,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     const retry = rememberRetry(group.id, state, reason,
       group.directSend && group.completed === 0 && !group.item?.accepted ? group.items : undefined);
     publish({ id: group.id, direction: group.direction, state, reason,
+      ...(group.directPaste && {directPaste:!group.sealed, name:group.expectedFiles[0].name}),
       ...(group.count===1 && (job?.offer?.name || group.items?.[0]?.path) &&
         {name:basename(job?.offer?.name || group.items[0].path)}),
       bytes: group.bytes + (job?.bytes ?? 0), total: group.total ?? null,
@@ -207,12 +324,16 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
 
   function endBatch(group, state, reason, relay = false) {
     if (group !== batch) return;
+    if (group.direction === 'incoming') {
+      closedBatches.add(group.id);
+      if (closedBatches.size > 128) closedBatches.delete(closedBatches.values().next().value);
+    }
     batch = undefined;
     group.scanning?.abort();
     clearTimeout(group.timer);
     if (relay) sendResult('batch-fail', group.id, failureFields(reason));
     reportBatch(group, state, reason);
-    if (group.attachment) {
+    if (group.complete) {
       if (state === 'completed') group.complete({id:group.id});
       else group.reject(new FileJobError(reason ?? 'transfer'));
     }
@@ -223,7 +344,10 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     }
   }
 
-  function waitForBatch(group, duration = fileRecoveryWindow) {
+  function waitForBatch(group, duration) {
+    // A connected peer may still be hashing the next file. Only an actual
+    // disconnect uses the short recovery window.
+    duration ??= online ? fileWaitMs(group.total - group.bytes) : fileRecoveryWindow;
     clearTimeout(group.timer);
     group.timer = setTimeout(() => endBatch(group, 'failed', online ? 'transfer' : 'offline', true),
       duration).unref();
@@ -257,7 +381,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     }
     const slot = group.requestedSlots ? group.requestedSlots.shift() : group.completed;
     if (slot === undefined) {
-      waitForBatch(group, group.shell ? 120_000 : fileRecoveryWindow);
+      waitForBatch(group, group.shell ? 120_000 : undefined);
       return;
     }
     const source = group.items[slot];
@@ -273,7 +397,14 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
 
   function send(command, id, fields = {}) {
     if (!online) throw new FileJobError('offline');
-    const line = `file ${JSON.stringify({ command, id, ...fields })}`;
+    // A relay uses the already agreed name. Avoid repeating long names
+    // in a batch offer, whose control frame is limited to 512 bytes.
+    const data = {command, id, ...fields};
+    if (relay) {
+      data.relay = relay.selection.id;
+      if (command === 'offer') delete data.name;
+    }
+    const line = 'file ' + JSON.stringify(data);
     if (Buffer.byteLength(line) > 512) throw new FileJobError('source');
     sendFrame(line);
   }
@@ -288,9 +419,14 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     if (online) send(command, id, fields);
   }
 
-  function begin(id, direction, state, group) {
-    const job = { id, direction, batch: group, controller: new AbortController() };
-    job.timer = setTimeout(() => fail(job, 'transfer'), 5 * 60 * 1000).unref();
+  function armIdleTimer(job, size) {
+    clearTimeout(job.timer);
+    job.timer = setTimeout(() => fail(job, 'transfer'), fileWaitMs(size)).unref();
+  }
+
+  function begin(id, direction, state, group, pasteDescriptor) {
+    const job = { id, direction, batch: group, pasteDescriptor, controller: new AbortController() };
+    armIdleTimer(job);
     active = job;
     announce(job, state);
     return job;
@@ -333,7 +469,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         group.completed += 1;
         if (group.completed === group.count) finishBatchDelivery(group);
         else {
-          waitForBatch(group, group.shell ? 120_000 : fileRecoveryWindow);
+          waitForBatch(group, group.shell ? 120_000 : undefined);
           reportBatch(group, 'waiting');
         }
         sendResult('batch-stored', job.id, { batchId: group.id });
@@ -367,11 +503,22 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     else fail(job, 'destination', false);
   }
 
+  // Closing the last cancel window and submitting the atomic filesystem
+  // operation must be synchronous. A later receipt can still be in flight.
+  function sealPaste(job) {
+    const task = job.batch ?? job;
+    if (active !== job || task.sealed || !(task.directPaste || job.pasteDescriptor)) return;
+    task.sealed = true;
+    announce(job, job.state);
+  }
+
   function fileTransfer(job) {
     const options = { pair, address, offer: job.offer, signal: job.controller.signal, maxBytes,
       progress(bytes) {
         if (active !== job) return;
         const previous = job.bytes;
+        if (bytes === job.offer.size && job.offer.folder) armIdleTimer(job, bytes);
+        else if (bytes > (previous ?? 0)) job.timer.refresh();
         job.bytes = bytes;
         const now = Date.now();
         if (bytes < previous || bytes === job.offer.size || now - (job.lastProgress ?? 0) >= 200) {
@@ -382,6 +529,9 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     };
     if (job.direction === 'incoming') {
       return { ...options, directory: job.directory, targetName: job.targetName, remainingBytes: job.remainingBytes,
+        onCommit() {
+          if (!job.batch || job.batch.completed + 1 === job.batch.count) sealPaste(job);
+        },
         attachment: (job.batch ?? job).attachment,
         pinnedDirectory: (job.batch ?? job).pinnedDirectory };
     }
@@ -391,15 +541,20 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         if (current.isSymbolicLink() || !sameFile(current, job.identity)) throw new FileJobError('source');
       },
       async read(position, length) {
-        if (job.folder) return job.folder.read(position, length);
-        const data = Buffer.allocUnsafe(length);
-        let lengthRead = 0;
-        while (lengthRead < length) {
-          const { bytesRead } = await job.file.read(data, lengthRead, length - lengthRead, position + lengthRead);
-          if (!bytesRead) throw new FileJobError('source');
-          lengthRead += bytesRead;
+        try {
+          if (job.folder) return await job.folder.read(position, length);
+          const data = Buffer.allocUnsafe(length);
+          let lengthRead = 0;
+          while (lengthRead < length) {
+            const { bytesRead } = await job.file.read(data, lengthRead, length - lengthRead, position + lengthRead);
+            if (!bytesRead) throw new FileJobError('source');
+            lengthRead += bytesRead;
+          }
+          return data;
+        } catch {
+          job.controller.signal.throwIfAborted();
+          throw new FileJobError('source');
         }
-        return data;
       },
     };
   }
@@ -407,12 +562,14 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
   function closePreview(preview, notify = false) {
     if (preview !== drag) return;
     drag = undefined;
+    localRelease = undefined;
     clearTimeout(preview.timer);
     if (preview.armed) nativeControl(`drag-disarm ${preview.id}`);
     if (notify && online) send('drag-cancel', preview.id);
   }
 
   function holdPreview(preview) {
+    localRelease = undefined;
     preview.timer = setTimeout(() => closePreview(preview, true), 30000).unref();
     drag = preview;
     return preview;
@@ -430,7 +587,15 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new FileJobError('source');
   }
 
-  async function describeLocalFile(path, deferFolders = false, scanSignal) {
+  async function describeLocalFile(path, deferFolders = false, scanSignal, snapshot = false) {
+    try { return await inspectSource(path, deferFolders, scanSignal, snapshot); }
+    catch (error) {
+      scanSignal?.throwIfAborted();
+      throw new FileJobError(error.reason === 'limit' ? 'limit' : 'source');
+    }
+  }
+
+  async function inspectSource(path, deferFolders, scanSignal, snapshot) {
     checkPath(path);
     const metadata = await lstat(path);
     if (metadata.isSymbolicLink()) throw new FileJobError('source');
@@ -441,7 +606,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       folder: directory });
     validateFileDescriptor(descriptor, maxBytes);
     return { descriptor, identity: metadata, folderIdentity: folder?.identity,
-      ...(scanSignal && folder && {pasteSnapshot:folder}) };
+      ...(snapshot && folder && {pasteSnapshot:folder}) };
   }
 
   async function previewFile(path, handoff = false) {
@@ -484,6 +649,18 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     }
   }
 
+  // A rejected copy is not an offer. Signal it without a name or path and
+  // never let a late metadata failure invalidate the next selection.
+  function rejectCopy(selection, historical, metadata, error) {
+    if (clipboard.outgoing !== selection) throw new FileJobError('cancelled');
+    const notify = !historical && canRepeat(selection.id,'outgoing');
+    clearClipboard('outgoing', true);
+    const reason = error.reason === 'limit' ? 'limit' : 'source';
+    if (notify) send('clipboard-rejected', selection.id, {reason,stamp:metadata?.stamp,directed:metadata?.directed});
+    if (error.reason) throw error;
+    throw new FileJobError(reason);
+  }
+
   async function copyClipboard(path, historical = false, metadata) {
     if (!online) throw new FileJobError('offline');
     if (path === null) { clearClipboard('outgoing', true); return {}; }
@@ -498,20 +675,21 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       if (!historical) onClipboard('local', { id: selection.id, paths: [path], descriptor: info.descriptor }, selection.directed);
       return { id: selection.id };
     } catch (error) {
-      if (clipboard.outgoing === selection) clearClipboard('outgoing');
-      throw error;
+      rejectCopy(selection,historical,metadata,error);
     }
   }
 
-  async function describeBatch(paths, deferFolders = false, scanSignal) {
-    if (!Array.isArray(paths) || paths.length < 2 || paths.length > maxBatchFiles) throw new FileJobError('source');
-    const items = await Promise.all(paths.map(async (path) => ({ path, ...await describeLocalFile(path, deferFolders, scanSignal) })));
-    const total = items.reduce((sum, item) => sum + item.descriptor.size, 0);
-    if (total > maxBatchBytes) throw new FileJobError('source');
+  async function describeBatch(paths, deferFolders = false, scanSignal, snapshot = false) {
+    countPaths(paths, 2);
+    const items = await inspectItems(paths, async (path) => {
+      scanSignal?.throwIfAborted();
+      return { path, ...await describeLocalFile(path, deferFolders, scanSignal, snapshot) };
+    });
+    const total = sumSizes(items.map(item => item.descriptor));
     return { items, total };
   }
 
-  async function copyClipboardBatch(paths, historical = false, metadata) {
+  async function copyClipboardBatch(paths, historical = false, metadata, rejected) {
     if (!online) throw new FileJobError('offline');
     if (paths === null) return copyClipboard(null);
     if (!allowFiles() || !clipboardEnabled || !allowClipboardSend()) throw new FileJobError('receive-disabled');
@@ -519,6 +697,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     const selection = { id: randomBytes(16).toString('hex'), directed: metadata?.directed };
     holdClipboard('outgoing', selection);
     try {
+      if (rejected === 'limit' || rejected === 'source') throw new FileJobError(rejected);
       const { items, total } = await describeBatch(paths, true);
       if (!canRepeat(selection.id, 'outgoing')) throw new FileJobError('cancelled');
       selection.descriptor = { name: items[0].descriptor.name, size: total, count: items.length };
@@ -530,8 +709,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       if (!historical) onClipboard('local', { id: selection.id, paths: [...paths], descriptor: selection.descriptor }, selection.directed);
       return { id: selection.id };
     } catch (error) {
-      if (clipboard.outgoing === selection) clearClipboard('outgoing', true);
-      throw error;
+      rejectCopy(selection,historical,metadata,error);
     }
   }
 
@@ -562,7 +740,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
   function appendManifest(selection, index, descriptor) {
     validateFileDescriptor(descriptor, maxBytes);
     if (selection.files.length >= selection.count || index !== selection.files.length
-      || selection.bytes + descriptor.size > selection.total) throw new FileJobError('source');
+      || descriptor.size > selection.total - selection.bytes) throw new FileJobError('source');
     selection.bytes += descriptor.size;
     selection.files.push(descriptor);
     if (selection.files.length !== selection.count) return false;
@@ -601,7 +779,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     const selection = clipboard.incoming;
     const current = () => !signal.aborted && clipboard.incoming === selection
       && canRepeat(id,'incoming') && selected();
-    if (!selection || selection.id !== id || !current()) throw new FileJobError('source');
+    if (!selection?.descriptor || selection.id !== id || !current()) throw new FileJobError('source');
     const abort = () => cancelAttachment(id);
     try {
       return await cache.prepare(selection.files ?? [selection.descriptor], target => {
@@ -623,16 +801,16 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     }
   }
 
-  async function pasteSaved(selection, directory, attachment) {
+  async function pasteSaved(selection, directory, attachment, waitForCompletion) {
     const saved = selection.saved;
     if (selection.checking) throw new FileJobError('busy');
     selection.checking = true;
     let valid;
     try {
-      const matches = await Promise.all(saved.map(async ({path,identity}) => {
+      const matches = await inspectItems(saved, async ({path,identity}) => {
         const item = await lstat(path);
         return item.isFile() && item.nlink === 1 && sameFile(item,identity) && await realpath(path) === path;
-      }));
+      });
       valid = matches.every(Boolean);
     } catch { valid = false; }
     finally { selection.checking = false; }
@@ -642,9 +820,9 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     if (active || drag || batch) throw new FileJobError('busy');
     if (!valid) {
       delete selection.saved;
-      return pasteClipboard(selection.id,directory,attachment);
+      return pasteClipboard(selection.id,directory,attachment,{waitForCompletion});
     }
-    const job = begin(randomBytes(16).toString('hex'),'incoming','preparing');
+    const job = begin(randomBytes(16).toString('hex'),'incoming','preparing',undefined,!attachment && selection.descriptor);
     job.localCopy = true;
     job.attachment = attachment;
     job.selection = selection.id;
@@ -670,17 +848,35 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         try {
           if (!sameFile(identity,await file.stat())) throw new FileJobError('source');
           let sealed;
+          const base = job.bytes;
           // Recompute the digest while copying. Never share writable hard links
           // with the first destination or trust size and timestamps alone.
           job.receipt = await receiveCommittedFile({directory:dest,offer,maxBytes,signal,
             stream:file.createReadStream({autoClose:false}),
+            remainingBytes:selection.descriptor.size - job.bytes,
+            progress(bytes) {
+              if (job !== active) return;
+              job.timer.refresh();
+              job.bytes = base + bytes;
+              const now = Date.now();
+              if (now - (job.lastProgress ?? 0) >= 200) {
+                job.lastProgress = now;
+                announce(job,'receiving');
+              }
+            },
+            onCommit() {
+              if ((job.savedCount ?? 0) + 1 === saved.length) sealPaste(job);
+            },
             beforePublish:async (target,item) => {
               if (dest!==target) throw new FileJobError('destination');
               await verify();
               sealed=item;
             }});
+          signal.throwIfAborted();
+          if (active !== job) throw new FileJobError('cancelled');
           attachment?.stored(job.receipt,sealed);
-          job.bytes += offer.size;
+          job.savedCount = (job.savedCount ?? 0) + 1;
+          job.bytes = base + offer.size;
           announce(job,'receiving');
         } finally { await file.close(); }
       }
@@ -688,24 +884,24 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       finish(job,'completed');
       return {id:job.id};
     } catch (error) {
-      const reason=receiveFailure(error,'transfer');
+      const reason=signal.aborted ? 'cancelled' : receiveFailure(error,'transfer');
       fail(job,reason,false);
       throw new FileJobError(reason);
     } finally { drained?.(); }
   }
 
-  function pasteClipboard(id, directory, attachment) {
+  function pasteClipboard(id, directory, attachment, { waitForCompletion = false } = {}) {
     if (!allowFiles() || !clipboardEnabled || !allowClipboardReceive()) throw new FileJobError('receive-disabled');
     if (!online) throw new FileJobError('offline');
     if (active || drag || batch) throw new FileJobError('busy');
     const selection = clipboard.incoming;
-    if (!selection || selection.id !== id) throw new FileJobError('source');
+    if (!selection?.descriptor || selection.id !== id) throw new FileJobError('source');
     checkPath(directory);
-    if (selection.saved) return pasteSaved(selection,directory,attachment);
+    if (selection.saved) return pasteSaved(selection,directory,attachment,waitForCompletion);
     if (selection.files) {
       const group = { id: randomBytes(16).toString('hex'), direction: 'incoming',
         count: selection.files.length, total: selection.descriptor.size, completed: 0, bytes: 0,
-        expectedFiles: selection.files, targetDirectory: directory, selection: id,
+        expectedFiles: selection.files, targetDirectory: directory, selection: id, directPaste: !attachment,
         capture:selection.descriptor.folder ? undefined : selection };
       batch = group;
       waitForBatch(group);
@@ -713,15 +909,20 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       if (attachment) {
         group.attachment=attachment;
         group.pinnedDirectory=attachment.pinned;
+      }
+      // The native request must see a delayed disk failure or a user cancellation,
+      // even when the batch size is only known after the source scans its folders.
+      if (attachment || waitForCompletion) {
         return awaitNativeTransfer(group,'clipboard-paste',{selection:id});
       }
       send('clipboard-paste', group.id, { selection: id });
       return { id: group.id };
     }
-    const job = begin(randomBytes(16).toString('hex'), 'incoming', 'waiting');
+    const job = begin(randomBytes(16).toString('hex'), 'incoming', 'waiting', undefined, !attachment && selection.descriptor);
     job.native = true;
     job.selection = id;
     job.descriptor = selection.descriptor;
+    armIdleTimer(job, job.descriptor.size);
     if (!selection.descriptor.folder) job.capture = selection;
     job.attachment = attachment;
     job.pinnedDirectory = attachment?.pinned;
@@ -766,7 +967,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     if (group !== batch || !online || !group.dropRequests?.length || group.dropRequest || active || group.placing) return;
     const request = group.dropRequests.shift();
     group.dropRequest = request;
-    waitForBatch(group, 300_000);
+    waitForBatch(group, fileWaitMs(group.expectedFiles[request.index].size));
     reportBatch(group, 'waiting');
     send('drag-item', group.id, { index: request.index, ...(group.shell && { shell: true }) });
   }
@@ -810,6 +1011,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     job.shell = shell;
     job.edgeDrag=edgeDrag;
     job.descriptor = descriptor;
+    armIdleTimer(job, descriptor.size);
     job.targetName = targetName;
     job.targetDirectory = dirname(path);
     return awaitNativeTransfer(job, 'drag-commit', shell ? { shell: true } : {});
@@ -897,6 +1099,19 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     const progress = () => {
       signal.throwIfAborted();
       job.sourceTimer.refresh();
+      job.timer.refresh();
+    };
+    // Reads are already asynchronous. Give pending input/IPC a full turn
+    // between groups of hashes even when storage serves from cache.
+    let nextTurn = performance.now() + 4;
+    const hashBlock = async (hash, bytes) => {
+      progress();
+      hash.update(bytes);
+      if (performance.now() >= nextTurn) {
+        await yieldTurn();
+        signal.throwIfAborted();
+        nextTurn = performance.now() + 4;
+      }
     };
     try {
       const initial = await lstat(path);
@@ -915,15 +1130,15 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         progress();
         stage = 'reading';
         size = job.folder.size;
-        for (let offset = 0; offset < size; offset += 64 * 1024) {
-          hash.update(await job.folder.read(offset, Math.min(64 * 1024, size - offset)));
-          progress();
+        for (let offset = 0; offset < size; offset += sourceReadBlock) {
+          await hashBlock(hash, await job.folder.read(offset, Math.min(sourceReadBlock, size - offset)));
         }
         stage = 'verifying';
         if (!sameFile(await lstat(path), initial)) throw new FileJobError('source');
         job.identity = initial;
       } else {
-        if (!initial.isFile() || initial.size > maxBytes) throw new FileJobError('source');
+        if (!initial.isFile()) throw new FileJobError('source');
+        if (!Number.isSafeInteger(initial.size) || initial.size > maxBytes) throw new FileJobError('limit');
         stage = 'opening';
         // A local source can change type between stat and open. Avoid blocking on a replacement FIFO.
         const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
@@ -941,9 +1156,8 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         for (let offset = 0; offset < selected.size;) {
           const length = Math.min(buffer.length, selected.size - offset);
           const { bytesRead } = await file.read(buffer, 0, length, offset);
-          progress();
           if (bytesRead === 0) throw new FileJobError('source');
-          hash.update(buffer.subarray(0, bytesRead));
+          await hashBlock(hash, buffer.subarray(0, bytesRead));
           offset += bytesRead;
         }
         stage = 'verifying';
@@ -988,7 +1202,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     if (!allowFiles()) throw new FileJobError('receive-disabled');
     if (!online) throw new FileJobError('offline');
     if (active || drag || batch) throw new FileJobError('busy');
-    if (!Array.isArray(paths) || paths.length < 1 || paths.length > maxBatchFiles) throw new FileJobError('source');
+    countPaths(paths, 1);
     if (paths.length === 1) return submit(paths[0], selectedItems?.[0]?.identity, selectedItems?.[0]);
     for (const path of paths) checkPath(path);
     const group = { id: randomBytes(16).toString('hex'), direction: 'outgoing',
@@ -1012,7 +1226,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(directory))) throw new FileJobError('destination');
     let pinnedDirectory;
     const { files, selection } = record;
-    const total = files.reduce((sum, item) => sum + item.size, 0);
+    const total = sumSizes(files);
     try {
       const path = await realpath(directory);
       const entry = await stat(path);
@@ -1033,6 +1247,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       reportBatch(batch, 'waiting');
     } else {
       const job = begin(id, 'incoming', 'waiting');
+      armIdleTimer(job, files[0].size);
       Object.assign(job, props, { native: true, descriptor: files[0] });
     }
     send('retry-native', id, { previous: record.id });
@@ -1074,7 +1289,9 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
 
   async function prepareBatch(group, paths, selectedItems) {
     try {
-      const { items, total } = await describeBatch(paths, false, group.scanning?.signal);
+      const snapshot = Boolean(group.scanning);
+      group.scanning ??= new AbortController();
+      const { items, total } = await describeBatch(paths, false, group.scanning.signal, snapshot);
       if (group !== batch) return;
       if (group.selection && !canRepeat(group.selection,'outgoing')) throw new FileJobError('cancelled');
       if (selectedItems && items.some(({ identity, folderIdentity }, index) =>
@@ -1093,31 +1310,44 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
 
   function incomingBatch(metadata, size) {
     const { id, index, count, total } = metadata;
-    if (typeof id !== 'string' || !idPattern.test(id) || !Number.isInteger(count) || count < 2 || count > maxBatchFiles
-      || !Number.isInteger(total) || total < size || total > maxBatchBytes) throw new FileJobError('source');
+    if (typeof id !== 'string' || !idPattern.test(id) || !Number.isInteger(count) || count < 2
+      || !Number.isInteger(total) || total < size) throw new FileJobError('source');
+    if (count > maxBatchFiles || total > maxBatchBytes) throw new FileJobError('limit');
     const group = batch ?? { id, direction: 'incoming', count, total, completed: 0, bytes: 0 };
     if (group.selection && group.expectedFiles && group.id===id && group.count===count &&
         group.completed === 0 && index === 0) {
       const deferred = group.expectedFiles.filter(deferredFolder).length;
       if (deferred) {
-        const known = group.expectedFiles.reduce((sum,item)=>sum+item.size,0);
-        if (total < known + deferred * 6 || total > known + deferred * maxBytes) throw new FileJobError('source');
+        const unknown = total - sumSizes(group.expectedFiles);
+        if (unknown < deferred * 6) throw new FileJobError('source');
+        if (Math.ceil(unknown / deferred) > maxArchiveBytes) throw new FileJobError('limit');
         group.total = total;
       }
     }
     if (group.direction !== 'incoming' || id !== group.id || index !== group.completed || count !== group.count
-      || total !== group.total || group.bytes + size > total || (index === count - 1 && group.bytes + size !== total)) {
+      || total !== group.total || size > total - group.bytes || (index === count - 1 && size !== total - group.bytes)) {
       throw new FileJobError('source');
     }
     return group;
   }
 
   async function receiveOffer({ id, name, size, folder, sha256, native, batch: metadata, retry }) {
+    // A repeated control frame must not reject the original live request.
+    if (active?.id === id && active.direction === 'incoming' && active.offer) return;
+    if (metadata && closedBatches.has(metadata.id)) {
+      send('fail', id, { reason: 'cancelled' });
+      return;
+    }
+    if (batch?.direction === 'incoming' && metadata?.id === batch.id &&
+        Number.isInteger(metadata.index) && metadata.index >= 0 && metadata.index < batch.completed) return;
     const reserved = native === true && active?.id === id && active.direction === 'incoming' && active.native
       && active.state === 'waiting' && !active.offer;
     if ((active || drag || (batch && metadata?.id !== batch.id)) && !reserved) { send('fail', id, { reason: 'busy' }); return; }
     if (native === true && !reserved) { send('fail', id, { reason: 'source' }); return; }
     const reservedBatch = batch?.targetDirectory && metadata?.id === batch.id ? batch : undefined;
+    // prepareSource includes retry:1 only for receiver-initiated offers.
+    // Even item zero must match a live paste, drop or retry reservation.
+    if (retry === 1 && !reserved && !reservedBatch) { send('fail', id, { reason: 'source' }); return; }
     const pinned = batch?.receiveDirectory && metadata?.id === batch.id ? batch.receiveDirectory : undefined;
     if (!reserved && !reservedBatch && !pinned && (!receiveDirectory || !allowFiles())) { send('fail', id, { reason: 'receive-disabled' }); return; }
     const offer = { ...fileDescriptor({ name, size, folder }), sha256 };
@@ -1132,10 +1362,11 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         if (expected && !matchesOffer(expected, offer, group.selection)) throw new FileJobError('source');
       }
       if (reserved && !matchesOffer(active.descriptor, offer, active.selection)) throw new FileJobError('source');
-    } catch {
-      if (reserved) fail(active, 'source');
-      else if (reservedBatch) endBatch(reservedBatch, 'failed', 'source', true);
-      else send('fail', id, { reason: 'source' });
+    } catch (error) {
+      const reason = error.reason === 'limit' ? 'limit' : 'source';
+      if (reserved) fail(active, reason);
+      else if (reservedBatch) endBatch(reservedBatch, 'failed', reason, true);
+      else send('fail', id, failureFields(reason));
       return;
     }
     if (group) {
@@ -1145,6 +1376,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     }
     const job = reserved ? active : begin(id, 'incoming', 'preparing', group);
     job.offer = offer;
+    if (reserved) armIdleTimer(job);
     job.targetName = group?.dropRequest?.targetName ?? job.targetName;
     if (reserved) announce(job, 'preparing');
     const signal = job.controller.signal;
@@ -1164,6 +1396,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         if (target) throw new FileJobError('destination');
       }
       job.remainingBytes = group ? group.total - group.bytes : offer.size;
+      (group ?? job).attachment?.reserve?.(offer, job.remainingBytes);
       await requireReceiveCapacity(job.directory, receiveBytesNeeded(offer, job.remainingBytes));
       signal.throwIfAborted();
       if (!canStart(job)) throw new FileJobError('receive-disabled');
@@ -1233,11 +1466,13 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
   return {
     retry,
     submit,
-    transferring() { return Boolean(active || batch); },
+    reserveRelay(id,kind) { return openLane(id,kind,'incoming'); },
+    transferring() { return Boolean(active || batch) || [...lanes.values()].some(lane => lane.worker.transferring()); },
+    ownsTransfer(id) { return active?.id === id || batch?.id === id; },
     setReceiveDirectory(directory) { receiveDirectory = directory; },
     resetDragPreview() {
       if (drag) closePreview(drag, true);
-      if (!allowFiles()) clearNativeRetry();
+      if (!allowFiles()) { clearNativeRetry(); invalidateLanes(); }
     },
     submitBatch,
     previewFile,
@@ -1250,6 +1485,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     prepareAttachment,
     clipboardState() {
       const incoming = clipboard.incoming;
+      if (incoming?.failure) return {enabled:clipboardEnabled, file:null, failure:{id:incoming.id,reason:incoming.failure}};
       return { enabled: clipboardEnabled, file: incoming ? { id: incoming.id, ...incoming.descriptor } : null };
     },
     clearIncomingClipboard() { clearClipboardAssembly(); clearClipboard('incoming'); },
@@ -1261,6 +1497,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       if (!clipboard.outgoing?.directed) clearClipboard('outgoing', true);
     },
     refreshClipboardAccess() {
+      invalidateLanes();
       if (!allowFiles() || !allowClipboardSend()) clearClipboard('outgoing', true);
       if (!allowFiles() || !allowClipboardReceive()) {
         clearClipboardAssembly();
@@ -1270,6 +1507,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     setClipboard(enabled) {
       if (typeof enabled !== 'boolean') throw new FileJobError('source');
       clipboardEnabled = enabled;
+      invalidateLanes();
       if (!enabled) {
         clearClipboardAssembly();
         clearClipboard('outgoing', true);
@@ -1296,9 +1534,20 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       sendResult('drag-result', id, { accepted });
       finishShellJob(job, accepted);
     },
+    noteDragRelease({id, release, x, y}) {
+      if (!online || !allowFiles() || drag?.id !== id || drag?.direction !== 'incoming' ||
+          !drag.handoff || !drag.armed || !drag.descriptor) return;
+      if (release === 'cancelled') {
+        localRelease = {release};
+        return;
+      }
+      if (localRelease || !['remote','physical'].includes(release) ||
+          ![x,y].every(n => Number.isSafeInteger(n) && Math.abs(n) < 10_000_000)) return;
+      localRelease = {release,releaseX:x,releaseY:y};
+    },
     nativePreview() {
       return drag?.direction === 'incoming' && drag.descriptor ? { id: drag.id, ...drag.descriptor,
-        ...(drag.names && { files: drag.names }), ...(drag.handoff && { handoff: true }) } : null;
+        ...(drag.names && { files: drag.names }), ...(drag.handoff && { handoff: true }), ...localRelease } : null;
     },
     armIncoming(id) {
       if (!online) throw new FileJobError('offline');
@@ -1326,6 +1575,8 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       if (drag?.id === id) closePreview(drag, true);
     },
     cancel(id) {
+      if ((batch?.id === id && batch?.sealed) || (active?.id === id && active?.sealed)) throw new FileJobError('busy');
+      for (const lane of lanes.values()) if (lane.worker.ownsTransfer(id)) return lane.worker.cancel(id);
       if (batch && batch.id === id) {
         if (active?.batch === batch) fail(active, 'cancelled');
         else endBatch(batch, 'cancelled', 'cancelled', true);
@@ -1337,6 +1588,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     setOnline(ready) {
       if (ready === online) return;
       online = ready;
+      if (!ready) invalidateLanes(true);
       if (!ready && clipboard.incoming) cancelAttachment(clipboard.incoming.id);
       const job = active;
       if (ready) {
@@ -1352,6 +1604,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
           announce(job, job.state);
         }
         if (batch && !job) {
+          waitForBatch(batch, batch.placing ? 120_000 : undefined);
           reportBatch(batch, batch.placing ? 'placing' : 'waiting');
           nextBatchItem(batch);
           if (batch) requestNextDrop(batch);
@@ -1381,6 +1634,7 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
     },
     stop() {
       online = false;
+      invalidateLanes(true);
       recentResult = undefined;
       clearNativeRetry();
       if (drag) closePreview(drag);
@@ -1396,6 +1650,21 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
       try { message = JSON.parse(line.slice(5)); } catch { return; }
       if (typeof message?.id !== 'string' || !idPattern.test(message.id)) return;
       const { id, command, port, ticket } = message;
+      if (!relay) {
+        if (Object.hasOwn(message,'relay')) {
+          lanes.get(message.relay)?.route(message);
+          return;
+        }
+        if (command === 'relay-open') {
+          try { openLane(id,message.kind,'outgoing'); }
+          catch { send('relay-reject',id); }
+          return;
+        }
+        if (command === 'relay-ack') { lanes.get(id)?.ack(); return; }
+        if (command === 'relay-reject' || command === 'relay-release') { lanes.get(id)?.close(false); return; }
+      } else if (command === 'offer') {
+        message.name = relay.selection.files?.[batch?.completed]?.name ?? relay.selection.descriptor.name;
+      }
       if (command === 'batch-stored' && batch && batch.id === message.batchId && batch.item?.id === id) {
         batch.item.stored = true;
         nextBatchItem(batch);
@@ -1406,6 +1675,15 @@ export function createFileJobs({ role, pair, address, receiveDirectory, sendFram
         if (active?.batch === batch) rememberRejectedSource(active, message);
         if (active?.batch === batch) fail(active, reason, false);
         else endBatch(batch, reason === 'cancelled' ? 'cancelled' : 'failed', reason);
+        return;
+      }
+      if (command === 'clipboard-rejected') {
+        if (!relay && allowFiles() && clipboardEnabled && allowClipboardReceive() &&
+            ['source','limit'].includes(message.reason) && acceptCopy(id,message.stamp,message.directed)) {
+          clearClipboardAssembly();
+          holdClipboard('incoming', {id, failure:message.reason, directed:message.directed});
+          onCopyFailure(id);
+        }
         return;
       }
       if (command === 'clipboard-file') { receiveClipboard(message); return; }

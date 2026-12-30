@@ -4,6 +4,30 @@ import assert from 'node:assert/strict';
 import {meshControl} from '../mesh-control.mjs';
 import {meshCoordinator} from '../mesh-coordinator.mjs';
 
+test('display denials keep the seat local and cannot affect another offer or peer',()=>{
+  const wire=[], received=[];
+  const build=()=>meshControl({native:x=>received.push(x),changed(){},send:(id,m)=>wire.push(m)});
+  const a=build(),b=build();
+  for (const code of ['locked','dark']) {
+    a.local('offer right 900','b');
+    b.receive('a',wire.at(-1));
+    b.local('return '+code);
+    const reply=wire.at(-1);
+    assert.equal(reply.line,'return');
+    assert.equal(reply.display,code);
+    a.receive('c',reply);
+    assert.ok(a.state());
+    a.receive('b',reply);
+    assert.deepEqual(received.slice(-2),['return '+code,'primary-control local']);
+    assert.ok(!a.state() && !b.state());
+    a.local('offer right 900','b');
+    a.receive('b',reply);
+    assert.ok(a.state());
+    a.receive('b',{...reply,ticket:a.state().ticket,display:'locked\nkey 4 1'});
+    assert.equal(received.at(-2),'return');
+  }
+});
+
 test('target release, replay, stale ticket, cooldown, no injected echo',()=>{
   const log=[],wire=[];
   let at=0;

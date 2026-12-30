@@ -1,15 +1,81 @@
 // SPDX-License-Identifier: MPL-2.0
-import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { validateFileDescriptor } from './file-receipt.mjs';
+import { fileLimitError, maxArchiveBytes, validateFileDescriptor } from './file-receipt.mjs';
 
 const MAX_ENTRIES = 4096;
 const MAX_MANIFEST = 1024 * 1024;
 const MAX_DEPTH = 32;
+
+const changed = () => Object.assign(new Error('Unpacking directory changed'), { reason: 'destination' });
+const inspect = path => lstat(path, { bigint: true });
+const identity = s => [s.dev, s.ino, s.birthtimeNs].join(':');
+const keyFor = parts => parts.join('/').normalize('NFC');
+
+// Only entries actually created by this unpacker may be retired. Parent
+// timestamps change as children are added and removed, so pin directories by
+// identity and files by both identity and their post-close timestamps.
+function entryStamp(s) {
+  if (s.isDirectory()) return 'dir:' + identity(s);
+  if (!s.isFile() || s.nlink !== 1n) throw changed();
+  return ['file', identity(s), s.size, s.mtimeNs, s.ctimeNs].join(':');
+}
+
+function folderStamp(entries) {
+  const digest = createHash('sha256');
+  for (const name of [...entries.keys()].sort()) {
+    digest.update(JSON.stringify([name, entries.get(name).stamp]));
+  }
+  return digest.digest('hex');
+}
+
+async function checkEntry(root, entries, parts) {
+  const path = join(root, ...parts);
+  const entry = entries.get(keyFor(parts));
+  if (!entry || entryStamp(await inspect(path)) !== entry.stamp) throw changed();
+  // An ancestor could have been moved, then linked back under the same name.
+  // Checking only its descendant's inode would allow writes outside staging.
+  if (entry.directory && (await realpath(path)).normalize('NFC') !== path.normalize('NFC')) throw changed();
+  return path;
+}
+
+async function discardOwned(root, entries, verify) {
+  for (const { parts, directory } of [...entries.values()].reverse()) {
+    await verify();
+    if (parts.length > 1) await checkEntry(root, entries, parts.slice(0, -1));
+    const path = await checkEntry(root, entries, parts);
+    if (directory) await rmdir(path);
+    else await unlink(path);
+  }
+}
+
+// A compact receipt remains bounded even for 4096 entries. Never follow a
+// link, accept an extra entry as our own, or remove a tree recursively.
+export async function checkCommittedFolder(root, expected, retire = false) {
+  const entries = new Map();
+  const verify = () => checkEntry(root, entries, []);
+  async function visit(parts) {
+    const path = join(root, ...parts);
+    const info = await inspect(path);
+    const key = keyFor(parts);
+    if ((!parts.length && !info.isDirectory()) || entries.size > MAX_ENTRIES || entries.has(key)) throw changed();
+    entries.set(key, { parts, directory: info.isDirectory(), stamp: entryStamp(info) });
+    if (info.isDirectory()) {
+      for (const name of await readdir(path)) {
+        const child = [...parts, name];
+        validatePath(child);
+        await visit(child);
+      }
+      await checkEntry(root, entries, parts);
+    }
+  }
+  await visit([]);
+  if (folderStamp(entries) !== expected) throw changed();
+  await verify();
+  if (retire) await discardOwned(root, entries, verify);
+}
 
 function invalid() { return new Error('Invalid folder transfer'); }
 
@@ -23,6 +89,8 @@ function validatePath(parts) {
 }
 
 export async function describeFolder(path, maxBytes, signal, progress) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw invalid();
+  maxBytes = Math.min(maxBytes, maxArchiveBytes);
   const entries = [];
   const contents = [];
   // Local only. A child can be replaced without changing the parent directory's timestamps.
@@ -35,7 +103,7 @@ export async function describeFolder(path, maxBytes, signal, progress) {
     children.sort();
     for (const name of children) {
       signal?.throwIfAborted();
-      if (entries.length >= MAX_ENTRIES) throw invalid();
+      if (entries.length >= MAX_ENTRIES) throw fileLimitError();
       const parts = [...parent, name];
       validatePath(parts);
       const child = join(directory, name);
@@ -46,8 +114,8 @@ export async function describeFolder(path, maxBytes, signal, progress) {
         entries.push({ parts, directory: true });
         await walk(child, parts);
       } else if (info.isFile() && !info.isSymbolicLink()) {
+        if (!Number.isSafeInteger(info.size) || info.size > maxBytes - size) throw fileLimitError();
         size += info.size;
-        if (size > maxBytes) throw invalid();
         entries.push({ parts, size: info.size });
         contents.push({ path: child, info });
       } else throw invalid();
@@ -56,7 +124,7 @@ export async function describeFolder(path, maxBytes, signal, progress) {
 
   await walk(path, []);
   const manifest = Buffer.from(JSON.stringify(entries));
-  if (manifest.length > MAX_MANIFEST || size + manifest.length + 4 > maxBytes) throw invalid();
+  if (manifest.length > MAX_MANIFEST || manifest.length + 4 > maxBytes - size) throw fileLimitError();
   const header = Buffer.allocUnsafe(manifest.length + 4);
   header.writeUInt32BE(manifest.length);
   manifest.copy(header, 4);
@@ -69,11 +137,21 @@ export async function describeFolder(path, maxBytes, signal, progress) {
   }
 
   async function read(position, length) {
+    if (!Number.isSafeInteger(length) || length < 0 || !Number.isSafeInteger(position) ||
+        position < 0 || length > start - position) throw invalid();
     const result = Buffer.allocUnsafe(length);
+    // Random-access resume and large folders should not rescan every previous entry per block.
+    let lo = 0, hi = prefix.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (prefix[mid].end <= position) lo = mid + 1;
+      else hi = mid;
+    }
     let written = 0;
-    for (const chunk of prefix) {
+    for (let i = lo; i < prefix.length; i++) {
+      signal?.throwIfAborted();
+      const chunk = prefix[i];
       const cursor = position + written;
-      if (chunk.end <= cursor) continue;
       const offset = cursor - chunk.start;
       const count = Math.min(length - written, chunk.end - cursor);
       if (chunk.body) chunk.body.copy(result, written, offset, offset + count);
@@ -133,7 +211,7 @@ async function manifestAt(path, size) {
   } finally { await file.close(); }
 }
 
-async function publishDirectory(source, parent, name, signal, verify) {
+async function publishDirectory(source, parent, name, signal, verify, onCommit) {
   for (let attempt = 0; attempt < 100; attempt++) {
     await verify();
     signal?.throwIfAborted();
@@ -141,50 +219,77 @@ async function publishDirectory(source, parent, name, signal, verify) {
     const destination = join(parent, label);
     try { await mkdir(destination, { mode: 0o700 }); }
     catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+    const placeholder = entryStamp(await inspect(destination));
+    const unchanged = async () => entryStamp(await inspect(destination)) === placeholder;
     try {
+      await verify();
+      signal?.throwIfAborted();
+      if (!await unchanged()) throw changed();
       // Windows refuses to rename a directory over even an empty directory.
       if (process.platform === 'win32') await rmdir(destination);
+      signal?.throwIfAborted();
+      onCommit?.();
       await rename(source, destination);
       return destination;
     } catch (error) {
-      if (process.platform !== 'win32') await rmdir(destination).catch(() => {});
+      if (process.platform !== 'win32' && await unchanged().catch(() => false)) await rmdir(destination).catch(() => {});
       if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
     }
   }
   throw new Error('No available destination folder name');
 }
 
-export async function publishCommittedFolder(archive, parent, name, targetName, size, signal, verifyArchive) {
+export async function publishCommittedFolder(archive, parent, name, targetName, size, signal, verifyArchive, track = false, onCommit) {
+  if (!Number.isSafeInteger(size) || size > maxArchiveBytes) throw fileLimitError();
   await verifyArchive(size);
   const entries = await manifestAt(archive, size);
-  const staging = await mkdtemp(join(dirname(archive), 'folder-'));
-  const identity = await lstat(staging, { bigint: true });
+  const staging = await mkdtemp(join(await realpath(dirname(archive)), 'folder-'));
+  const owned = new Map();
+  const remember = (parts, info) => owned.set(keyFor(parts), {
+    parts, directory: info.isDirectory(), stamp: entryStamp(info),
+  });
+  const initial = await inspect(staging);
+  if (!initial.isDirectory()) throw changed();
+  remember([], initial);
   async function verifyFolder() {
     await verifyArchive(size);
-    const current = await lstat(staging, { bigint: true });
-    if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino)
-      throw Object.assign(new Error('Unpacking directory changed'), { reason: 'destination' });
+    await checkEntry(staging, owned, []);
   }
   let published = false;
   try {
     for (const entry of entries) {
       await verifyFolder();
       signal.throwIfAborted();
+      if (entry.parts.length > 1) await checkEntry(staging, owned, entry.parts.slice(0, -1));
       const path = join(staging, ...entry.parts);
-      if (entry.directory === true) await mkdir(path, { mode: 0o700 });
-      else {
-        const stream = entry.size
-          ? createReadStream(archive, { start: entry.offset, end: entry.offset + entry.size - 1 }) : Readable.from([]);
-        await pipeline(stream, createWriteStream(path, { flags: 'wx', mode: 0o600, flush: true }), { signal });
+      if (entry.directory === true) {
+        await mkdir(path, { mode: 0o700 });
+        const created = await inspect(path);
+        if (!created.isDirectory()) throw changed();
+        remember(entry.parts, created);
+      } else {
+        const output = await open(path, 'wx', 0o600);
+        let after;
+        try {
+          if (entry.size) {
+            const stream = createReadStream(archive, { start: entry.offset, end: entry.offset + entry.size - 1 });
+            try { await output.writeFile(stream, { signal }); }
+            finally { stream.destroy(); }
+          }
+          await output.sync();
+        } finally {
+          const before = await output.stat({ bigint: true }).finally(() => output.close());
+          after = await inspect(path);
+          if (!after.isFile() || identity(before) !== identity(after) || before.size !== after.size) throw changed();
+          remember(entry.parts, after);
+        }
+        if (after.size !== BigInt(entry.size)) throw invalid();
       }
     }
-    const path = await publishDirectory(staging, parent, targetName ?? name, signal, verifyFolder);
+    const path = await publishDirectory(staging, parent, targetName ?? name, signal, verifyFolder, onCommit);
     published = true;
-    return { path, bytes: size };
+    return { path, bytes: size, ...(track && { folderStamp: folderStamp(owned) }) };
   } finally {
-    // Do not remove a different directory now occupying the staging path.
-    if (!published && await verifyFolder().then(() => true, () => false)) {
-      await rm(staging, { recursive: true, force: true });
-    }
+    if (!published) await discardOwned(staging, owned, verifyFolder).catch(() => {});
   }
 }

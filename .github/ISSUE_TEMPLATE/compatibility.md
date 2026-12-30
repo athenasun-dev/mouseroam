@@ -22,4 +22,4 @@ Use Computer A and Computer B. Omit real names, network addresses, codes, keys, 
 
 ### Error category, if any
 
-<!-- Use a general category such as permission or unavailable. Leave out raw messages. -->
+<!-- For file drops, include the direction, which computer the mouse is connected to, whether a release prompt appeared, the Last file drop category and the number of previews. Omit names, coordinates and message contents. If input or files reached an unintended destination, stop and use SECURITY.md instead. -->

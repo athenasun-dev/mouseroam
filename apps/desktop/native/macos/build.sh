@@ -11,7 +11,7 @@ node native/cursor-locator.mjs macos
 cp target/icon/MouseRoam.icns "$app/Contents/Resources/"
 mkdir -p "$app/Contents/MacOS"
 xcrun swiftc -target "$target" -O -framework AppKit -framework WebKit ../../prototypes/dual-device-native/macos/EdgeGeometry.swift \
-  native/macos/NativeTranslations.swift native/macos/NativeLocalization.swift native/macos/Status.swift native/macos/FileDrop.swift native/macos/EdgeDrag.swift native/macos/AttachmentPaste.swift native/macos/FileClipboard.swift native/macos/LaunchView.swift native/macos/PermissionGuide.swift native/macos/LoginItem.swift native/macos/DesktopWindow.swift native/macos/main.swift \
+  native/macos/NativeTranslations.swift native/macos/NativeLocalization.swift native/macos/Status.swift native/macos/FileDrop.swift native/macos/EdgeDrag.swift native/macos/AttachmentPaste.swift native/macos/FileClipboard.swift native/macos/FileRelay.swift native/macos/LaunchView.swift native/macos/PermissionGuide.swift native/macos/LoginItem.swift native/macos/DesktopWindow.swift native/macos/main.swift \
   -o "$app/Contents/MacOS/MouseRoam"
 xcrun swiftc -target "$target" ../../prototypes/dual-device-native/macos/Input.swift ../../prototypes/dual-device-native/macos/FinderPaste.swift \
   ../../prototypes/dual-device-native/macos/EdgeGeometry.swift \

@@ -105,10 +105,11 @@ final class LaunchView: NSView {
 @MainActor
 final class LaunchMessages: NSObject, WKScriptMessageHandler {
     var receive: ((String)->Void)?
-    var login: ((String, WKScriptMessage)->Void)?
+    var command: ((String, WKScriptMessage)->Void)?
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let signal = message.body as? String else { return }
-        if signal.hasPrefix("login-") { login?(signal, message) }
+        if signal.hasPrefix("login-") || signal == "mac-lock-on" || signal == "mac-lock-off" ||
+            signal.hasPrefix("diagnostic-copy:") { command?(signal, message) }
         else { receive?(signal) }
     }
 }

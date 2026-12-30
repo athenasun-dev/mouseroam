@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtemp, mkdir, readdir, readFile, writeFile, rename, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +10,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createFileJobs } from '../file-jobs.mjs';
+import { fileWaitMs } from '../file-channel.mjs';
 
 const relay = fileURLToPath(new URL('../../../prototypes/dual-device-native/relay/peer.mjs', import.meta.url));
 
@@ -161,7 +164,10 @@ test('a selected symbolic link cannot expose another file, while parent director
   }
   await assert.rejects(peers.host.previewFile(alias),{reason:'source'});
   await assert.rejects(peers.host.copyClipboard(alias),{reason:'source'});
-  assert.deepEqual(frames,[]);
+  assert.match(frames[0]?.id,/^[a-f0-9]{32}$/);
+  assert.deepEqual(frames,[{command:'clipboard-rejected',id:frames[0].id,reason:'source'}]);
+  assert.equal(peers.guest.clipboardState().file,null);
+  assert.equal(peers.guest.clipboardState().failure.reason,'source');
   const parent=directory+'-link';
   await symlink(directory,parent,'junction');
   const throughAlias=join(parent,'synthetic.txt');
@@ -170,6 +176,156 @@ test('a selected symbolic link cannot expose another file, while parent director
   const {id}=peers.host.submit(throughAlias);
   await wait(id,'completed');
   assert.equal(await readFile(join(directory,'synthetic (2).txt'),'utf8'),'allowed');
+});
+
+test('rejected clipboard replacement invalidates stale files, sends no local names and expires on the next copy',async t=>{
+  const {peers,file,frames,directory}=await fixture(t);
+  const {id}=await peers.host.copyClipboard(file);
+  assert.equal(peers.guest.clipboardState().file.id,id);
+  await assert.rejects(peers.host.copyClipboardBatch(Array(65).fill(file)),{reason:'limit'});
+  const failure=peers.guest.clipboardState().failure;
+  assert.deepEqual(frames.slice(-2),[{command:'clipboard-clear',id},
+    {command:'clipboard-rejected',id:failure.id,reason:'limit'}]);
+  for(const stale of [id,failure.id]) assert.throws(()=>peers.guest.pasteClipboard(stale,directory),{reason:'source'});
+  const fresh=await peers.host.copyClipboard(file);
+  assert.equal(peers.guest.clipboardState().failure,undefined);
+  assert.equal(peers.guest.clipboardState().file.id,fresh.id);
+  await assert.rejects(peers.host.copyClipboardBatch([],false,undefined,'source'),{reason:'source'});
+  assert.equal(peers.guest.clipboardState().failure.reason,'source');
+  assert.deepEqual(await readdir(directory),[]);
+});
+
+test('a direct native paste waits for the final result and can be cancelled while waiting for a single or batch offer',async t=>{
+  const {peers,file,folder,latest,directory,access}=await fixture(t);
+  access.intercept=(_,frame)=>frame.command==='clipboard-paste';
+  for(const paths of [[file],[file,folder]]) {
+    const {id}=await peers.host.copyClipboardBatch(paths);
+    const pending=peers.guest.pasteClipboard(id,directory,undefined,{waitForCompletion:true});
+    const task=latest.guest;
+    assert.equal(task.directPaste,true);
+    assert.equal(task.state,'waiting');
+    assert.notEqual(task.id,id);
+    peers.guest.cancel(task.id);
+    await assert.rejects(pending,{reason:'cancelled'});
+    assert.equal(latest.guest.state,'cancelled');
+    assert.deepEqual(await readdir(directory),[]);
+  }
+});
+
+for (const role of ['guest','host']) {
+  test(`${role} refuses delayed item zero after cancellation, then permits a new paste and a direct send`,async t=>{
+    const {peers,file,folder,latest,directory,access,frames,wait}=await fixture(t);
+    const sender=role==='guest'?'host':'guest';
+    const peer=peers[role];
+    const fallback=directory+'-fallback';
+    await mkdir(fallback);
+    peer.setReceiveDirectory(fallback);
+    const {id}=await peers[sender].copyClipboardBatch([file,folder]);
+    let deliver, late;
+    access.intercept=(from,frame,release)=>{
+      if(from!==sender || frame.command!=='offer' || deliver) return false;
+      late=frame;
+      deliver=release;
+      return true;
+    };
+    const paste=()=>peer.pasteClipboard(id,directory,undefined,{waitForCompletion:true});
+    const pending=paste();
+    const cancelled=latest[role].id;
+    for(let i=0;!deliver && i<300;i++) await delay(10);
+    assert.equal(late?.batch?.id,cancelled);
+    assert.equal(late.batch.index,0);
+    assert.equal(late.retry,1);
+    peer.cancel(cancelled);
+    await assert.rejects(pending,{reason:'cancelled'});
+    await wait(cancelled,'cancelled');
+    const count=frames.length;
+    deliver();
+    deliver();
+    const legacy={...late};
+    delete legacy.retry;
+    peer.onFrame('file '+JSON.stringify(legacy));
+    await delay(25);
+    assert.equal(latest[role].state,'cancelled');
+    assert.equal(peer.transferring(),false);
+    assert.ok(!frames.slice(count).some(f=>['ready','accept'].includes(f.command)));
+    const fresh=paste();
+    deliver();
+    let current;
+    access.intercept=(from,frame,release)=>{
+      if (from!==sender || frame.command!=='offer') return false;
+      release();
+      if (frame.batch.index===0) {
+        current=frame;
+        release(); // Same live job; a busy reply would abort the sender.
+      } else {
+        peer.onFrame('file '+JSON.stringify(current)); // Already stored item.
+      }
+      return true;
+    };
+    const transfer=await fresh;
+    assert.notEqual(transfer.id,cancelled);
+    await wait(transfer.id,'completed');
+    assert.deepEqual(await readdir(fallback),[]);
+    assert.equal(await readFile(join(directory,'folder','nested.txt'),'utf8'),'nested');
+    access.intercept=undefined;
+    const direct=peers[sender].submitBatch([file,folder]);
+    await wait(direct.id,'completed');
+    assert.equal(await readFile(join(fallback,'sample.txt'),'utf8'),'data');
+    const first=frames.find(f=>f.command==='offer' && f.batch?.id===direct.id);
+    peer.onFrame('file '+JSON.stringify(first));
+    assert.equal(peer.transferring(),false);
+    assert.equal(latest[role].state,'completed');
+  });
+}
+
+test('timed out or disconnected paste cannot turn into a default-directory delivery',async t=>{
+  const {peers,file,folder,latest,directory,access}=await fixture(t);
+  const peer=peers.guest;
+  peer.setReceiveDirectory(directory);
+  access.intercept=(_,frame)=>frame.command==='clipboard-paste';
+  const {id}=await peers.host.copyClipboardBatch([file,folder]);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const pending=peer.pasteClipboard(id,directory,undefined,{waitForCompletion:true});
+  const task=latest.guest;
+  const expired=assert.rejects(pending,{reason:'transfer'});
+  t.mock.timers.tick(fileWaitMs(task.total)+1);
+  await expired;
+  peer.setOnline(false);
+  peer.setOnline(true);
+  const offer={command:'offer',id:'1'.repeat(32),name:'late.bin',size:4,sha256:'2'.repeat(64),
+    batch:{id:task.id,count:2,index:0,total:10}};
+  peer.onFrame('file '+JSON.stringify(offer));
+  assert.equal(peer.transferring(),false);
+  peer.onFrame('file '+JSON.stringify({...offer,retry:1,batch:{...offer.batch,id:'3'.repeat(32)}}));
+  assert.equal(peer.transferring(),false);
+  assert.equal(latest.guest.state,'failed');
+  assert.deepEqual(await readdir(directory),[]);
+});
+
+test('a batch returns a late capacity failure to the native paste request without leaving a partial file',async t=>{
+  const {peers,file,folder,latest,directory}=await fixture(t);
+  const {id}=await peers.host.copyClipboardBatch([file,folder]);
+  const check=t.mock.method(fs,'statfs',async()=>({bavail:0n,bsize:4096n}));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(peers.guest.pasteClipboard(id,directory,undefined,{waitForCompletion:true}),{reason:'full'});
+    assert.equal(latest.guest.reason,'full');
+    assert.deepEqual(await readdir(directory),[]);
+  } finally {check.mock.restore();syncBuiltinESMExports();}
+});
+
+test('stopping after the first receipt retains exactly the confirmed batch prefix',async t=>{
+  const {peers,file,folder,latest,directory,access}=await fixture(t);
+  const {id}=await peers.host.copyClipboardBatch([file,folder]);
+  access.intercept=(side,frame)=>{
+    if (side!=='guest' || frame.command!=='batch-stored') return false;
+    queueMicrotask(()=>peers.guest.cancel(latest.guest.id));
+    return true;
+  };
+  await assert.rejects(peers.guest.pasteClipboard(id,directory,undefined,{waitForCompletion:true}),{reason:'cancelled'});
+  assert.deepEqual(await readdir(directory),['sample.txt']);
+  assert.equal(await readFile(join(directory,'sample.txt'),'utf8'),'data');
+  assert.equal(latest.guest.filesCompleted,1);
 });
 
 test('withdrawn file permissions reject the pending preview and clipboard before creating any file job', async t => {

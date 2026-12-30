@@ -12,6 +12,31 @@ import {makeIdentity} from '../pairing.mjs';
 import {discoveryFingerprint} from '../discovery.mjs';
 import {sealCache} from '../mesh-cache.mjs';
 import {signGrant} from '../mesh-grant.mjs';
+import {pollVisible} from '../ui/workspaces.mjs';
+
+test('hidden page stops advisory polling, resumes immediately and releases its listener',t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const page=new EventTarget();
+  let count=0;
+  page.hidden=true;
+  const stop=pollVisible(()=>count++,page);
+  const hide=value=>{page.hidden=value; page.dispatchEvent(new Event('visibilitychange'));};
+  t.mock.timers.tick(5000);
+  assert.equal(count,0);
+  hide(false);
+  assert.equal(count,1);
+  t.mock.timers.tick(2500);
+  assert.equal(count,2);
+  hide(true);
+  t.mock.timers.tick(5000);
+  assert.equal(count,2);
+  hide(false);
+  assert.equal(count,3);
+  stop();
+  hide(false);
+  t.mock.timers.tick(2500);
+  assert.equal(count,3);
+});
 
 async function fixture(){
   return join(await mkdtemp(join(tmpdir(),'mroam-space-')),'settings.json');

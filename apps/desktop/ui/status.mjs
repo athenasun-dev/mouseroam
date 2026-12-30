@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { mountFirstUse } from '/first-use.mjs';
 import { t, locale, localize } from './i18n.mjs';
-import { mountWorkspaces, workspaceHeaders } from '/workspaces.mjs';
-import { mountLoginItem, restoreSetupDestination, revealContent } from '/launch-ready.mjs';
+import { mountWorkspaces, workspaceHeaders, pollVisible } from '/workspaces.mjs';
+import { copyDiagnosticText, mountLoginItem, restoreSetupDestination, revealContent } from '/launch-ready.mjs';
 import { bindingError, jumpError, defaultBinding, bindingLabels, recordedBinding } from '/history-shortcut.mjs';
 import { workstation, snapOrigin, dragOffset, previewScreens, screenSeams, screenBounds, screenPlacement, validScreens } from '/layout-geometry.mjs';
 
@@ -856,7 +856,7 @@ function renderTransfer(task, history = [], localName, peerName, connection) {
     interrupted: task.reason === 'cancelled' ? t('传输已取消') : t('传输已中断，请检查收件目录。'),
     failed: task.sourceStall ? t('读取源文件超时，请确认本机能打开该文件后重试。') : { busy: t('对侧正在处理另一个文件'), offline: t('设备离线'), 'receive-disabled': t('对侧未开启文件接收'),
       full:t('收件磁盘空间不足，请释放空间或选择其他目录'), 'capacity-unknown':t('无法确认剩余空间，请检查磁盘或重选目录'),
-      destination: t('接收目录不可写'), source: t('无法读取或接收该文件') }[task.reason] ?? t('文件未确认送达，请检查连接后重试。'),
+      destination: t('接收目录不可写'), limit:t('文件数量或大小超限'), source: t('无法读取或接收该文件') }[task.reason] ?? t('文件未确认送达，请检查连接后重试。'),
   }[state];
   const count = task.fileCount ? t(" · 已{0} {1}/{2} 个",task.awaitingShell ? t('准备') : t('确认'),task.filesCompleted,task.fileCount) : '';
   const uncertain = state === 'failed' && (task.filesCompleted > 0 || (!task.canRetry && !task.retryAtReceiver &&
@@ -1161,7 +1161,7 @@ function showPage(focus = false) {
   // Keep the existing About entry and use the same language picker in General.
   if (section === 'general') {
     get('general').append(get('language-group'));
-    if (!historyPopup) loginItem.read();
+    if (!historyPopup) { loginItem.read(); void refreshLockControl(); }
   } else if (section === 'about') get('about').querySelector('summary').after(get('language-group'));
   if(section==='controls') {
     get('hotkey-form').querySelector('output').textContent='';
@@ -1286,16 +1286,22 @@ let announcedContent = false;
 const feed = globalThis.crossScreenSession ? {} : new EventSource('/events');
 if (globalThis.crossScreenSession) queueMicrotask(listen);
 feed.onmessage = ({ data }) => {
+  const previousDrag = snapshot.dragCheck;
   const previousPaste = snapshot.pasteCheck;
   const previousLocator = snapshot.cursorLocator;
   snapshot = JSON.parse(data);
   if (historyPopup) { renderClipboardHistory(snapshot.clipboardHistory,snapshot.controller); return; }
+  if (diagnostics.open && (snapshot.connection !== 'online' || snapshot.group)) clearPointerLink();
   if (diagnostics.open && (previousLocator?.at !== snapshot.cursorLocator?.at ||
       previousLocator?.source !== snapshot.cursorLocator?.source ||
       previousLocator?.result !== snapshot.cursorLocator?.result)) renderLocatorCheck();
-  if (diagnostics.open && (previousPaste?.at !== snapshot.pasteCheck?.at ||
+  if (diagnostics.open && (previousDrag?.at !== snapshot.dragCheck?.at ||
+      previousDrag?.reason !== snapshot.dragCheck?.reason || previousPaste?.at !== snapshot.pasteCheck?.at ||
       previousPaste?.reason !== snapshot.pasteCheck?.reason ||
-      previousPaste?.hint !== snapshot.pasteCheck?.hint)) renderPasteCheck();
+      previousPaste?.hint !== snapshot.pasteCheck?.hint)) {
+    renderDragCheck();
+    renderPasteCheck();
+  }
   renderRecovery(snapshot);
   render(snapshot);
   if (!announcedContent) {
@@ -1306,7 +1312,11 @@ feed.onmessage = ({ data }) => {
 };
 feed.onerror = async () => {
   if (historyPopup) return;
+  readFailed = true;
+  clearPointerLink();
   snapshot.pasteCheck = undefined;
+  snapshot.dragCheck = undefined;
+  renderDragCheck();
   renderPasteCheck();
   snapshot.cursorLocator = undefined;
   renderLocatorCheck();
@@ -1345,6 +1355,35 @@ function showPreferences(values, updateFolder = true) {
   folderDisable.disabled = !values.receiveDirectory;
   settingsFields.hidden = false;
 }
+
+async function refreshLockControl(failed = false) {
+  const row = get('mac-lock-setting'), toggle = get('mac-lock-control');
+  const handler = window.webkit?.messageHandlers?.launch;
+  if (!handler || toggle.dataset.pending) return;
+  const value = await readSettings().then(data => data.macLockControl).catch(() => null);
+  if (!value || toggle.dataset.pending) { if (!value) row.hidden = true; return; }
+  row.hidden = false;
+  toggle.checked = value.enabled === true;
+  toggle.disabled = !value.available;
+  write('mac-lock-state', !value.available ? t('请先完成设备配对。') : failed ? t('设置未更改，请重试。') : '');
+}
+get('mac-lock-control').onchange = () => {
+  const toggle = get('mac-lock-control');
+  const enable = toggle.checked;
+  toggle.checked = !enable;
+  toggle.disabled = true;
+  toggle.dataset.pending = '1';
+  const done = event => {
+    clearTimeout(timeout);
+    window.removeEventListener('mouseroam-lock', done);
+    delete toggle.dataset.pending;
+    void refreshLockControl(event?.detail !== true);
+  };
+  const timeout = setTimeout(done, 90000);
+  window.addEventListener('mouseroam-lock', done);
+  try { window.webkit.messageHandlers.launch.postMessage(enable ? 'mac-lock-on' : 'mac-lock-off'); }
+  catch { done(); }
+};
 
 async function readSettings() {
   const response = await fetch('/settings', { headers: { 'X-CrossScreen-Settings': '1' } });
@@ -1511,6 +1550,51 @@ folderDisable.addEventListener('click', () => void changeSetting('receiveDirecto
 
 const diagnostics = get('diagnostics');
 const diagnosticCheck = get('diagnostic-check');
+const copyLog = get('diagnostic-copy');
+// Associate each displayed row with its approved summary. Never export the
+// whole DOM, event payload, connection endpoints or clipboard state.
+const logRows = new WeakMap();
+const handoffHistory = get('handoff-history');
+// Keep local clock labels in the UI. Use an unambiguous UTC day and millisecond
+// timestamp for every copied event, including events from the previous day.
+function utcStamp(ms) {
+  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 8640000000000000) return '';
+  return new Date(ms).toISOString().replace('T',' ').replace('Z',' UTC');
+}
+function logEvent(row, label, at, ...parts) {
+  const stamp = utcStamp(at);
+  if (stamp) logRows.set(row,[label,stamp,...parts].join(' · '));
+}
+function localEventTime(ms) {
+  const date = new Date(ms);
+  return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString(locale,{hour12:false})
+    : date.toLocaleString(locale,{hour12:false});
+}
+let inputSummary, lastCheck = '', readFailed = false, resetCopyLabel, copying = false;
+function diagnosticSummary() {
+  const version = document.querySelector('[data-app-version]').textContent;
+  const system = snapshot.platform === 'mac' ? 'macOS' : snapshot.platform === 'windows' ? 'Windows' : '';
+  const header = ['MouseRoam ' + version, system, utcStamp(Date.now())];
+  const lines = [header.filter(Boolean).join(' · '), t('连接与自检'), inputSummary];
+  if (readFailed) lines.push(t('暂时无法读取诊断。请核对本机后台。'));
+  else {
+    for (const row of get('diagnostic-rows').children) lines.push(logRows.get(row));
+    lines.push(lastCheck);
+  }
+  return lines.filter(Boolean).join('\n');
+}
+copyLog.addEventListener('click', async () => {
+  if (copyLog.disabled || copying || !diagnostics.open || location.hash !== '#diagnostics') return;
+  clearTimeout(resetCopyLabel);
+  copyLog.disabled = copying = true;
+  copyLog.textContent = t('复制日志');
+  let copied = false;
+  try { copied = await copyDiagnosticText(diagnosticSummary()); }
+  catch { /* Do not initiate a second write on a missing acknowledgement. */ }
+  copyLog.disabled = copying = false;
+  copyLog.textContent = copied ? t('已复制') : t('复制失败，请重试');
+  resetCopyLabel = setTimeout(() => { copyLog.textContent = t('复制日志'); }, 2200);
+});
 const recoverButton = get('input-recover');
 const restartButton = get('input-restart');
 let submittingRecovery = false;
@@ -1526,6 +1610,7 @@ function renderRecovery(state) {
   get('input-health').dataset.tone = !running && problem ? 'failed' : label===t('在线') ? 'ready' : '';
   recoverButton.disabled = restartButton.disabled = running || unavailable;
   restartButton.hidden = !result || result.running;
+  let summary;
   let message = t('恢复时双方回到本机。未放下的拖拽会取消，已开始的传输继续。');
   if (unavailable) message = t('请检查本机后台是否已启动。');
   else if (running) message = result?.action==='restart' ? t('正在重启本机键鼠服务…') : t('正在核对按键和控制状态…');
@@ -1534,10 +1619,13 @@ function renderRecovery(state) {
   else if (result) {
     const local = result.local==='held' ? t('当时有按键按住，已保留按键保护') :
       result.action==='restart' ? t('本机键鼠服务已重启') : t('本机已恢复');
-    const peer = {held:t('对端仍有按键按住'),clear:t('对端已恢复'),timeout:t('对端未确认，请在对端自检'),unavailable:t('请解锁对端后重试')};
-    message = new Date(result.at).toLocaleTimeString(locale,{hour12:false})+' · '+local+(result.peer ? ' · '+peer[result.peer] : '');
+    const peer = {held:t('对端仍有按键按住'),clear:t('对端已恢复'),timeout:t('对端未确认，请在对端自检'),unavailable:t('对端输入暂不可用，请检查对端桌面')};
+    const detail = [local,peer[result.peer]].filter(Boolean).join(' · ');
+    message = localEventTime(result.at)+' · '+detail;
+    summary = utcStamp(result.at)+' · '+detail;
   }
   write('input-result', message);
+  inputSummary = [t('键鼠控制'), label, (result || problem) && (summary || message)].filter(Boolean).join(' · ');
 }
 async function recoverInput(action) {
   if (submittingRecovery || snapshot.recovery?.running) return;
@@ -1698,12 +1786,47 @@ const diagnosticRows = {
   }],
 };
 
+const dragMessages = new Map([
+  ['direct', t('目标已直接接收')],
+  ['preparing', t('已松手，开始准备文件')],
+  ['cancelled', t('已取消拖放')],
+  ['no-release', t('未检测到有效松手，未准备文件')],
+  ['unknown-target', t('无法确认落点，请改用复制粘贴')],
+  ['partial', t('目标已尝试取件，请检查文件是否完整')],
+  ['unavailable', t('接力不可用，请检查连接和权限')],
+  ['full', t('已保留 10 批，请先取走或移除一批')],
+  ['rejected', t('未接收，可换个位置重试')],
+  ['accepted', t('目标已接收拖出的文件')],
+]);
+
+function renderDragCheck() {
+  get('diagnostic-drag')?.remove();
+  const check = snapshot.dragCheck;
+  const message = dragMessages.get(check?.reason);
+  if (!message || !Number.isSafeInteger(check.at)) return;
+  const age = Date.now() - check.at;
+  if (age < 0 || age >= 600_000) return;
+  const row = document.createElement('div');
+  const title = document.createElement('dt');
+  const info = document.createElement('dd');
+  row.id = 'diagnostic-drag';
+  title.textContent = t('最近文件拖放');
+  info.textContent = [new Date(check.at).toLocaleTimeString(locale,{hour12:false}),message].join(' · ');
+  logEvent(row,title.textContent,check.at,message);
+  row.append(title,info);
+  get('diagnostic-rows').append(row);
+}
+
 const pasteMessages = new Map([
   ['preparing', t('正在准备附件…')],
   ['failed', t('附件准备失败，请重新复制普通文件后再试。')],
   ['ready', t('附件已就绪，请在目标位置粘贴。')],
   ['excluded', t('当前应用使用系统粘贴。')],
   ['changed', t('复制内容或连接已变化，已取消准备。')],
+  ['source', t('文件不可用，请重新复制')],
+  ['limit', t('文件数量或大小超限')],
+  ['space', t('收件磁盘空间不足')],
+  ['attachment-limit', t('附件最多 16 项，共 1 GiB')],
 ]);
 
 const pasteHintMessages = new Map([
@@ -1746,16 +1869,19 @@ const locatorResults = new Map([
 ]);
 
 function renderLocatorCheck() {
+  const row = get('diagnostic-locator');
   const check = snapshot.cursorLocator;
   const source = locatorSources.get(check?.source);
   const result = locatorResults.get(check?.result);
   const date = Number.isSafeInteger(check?.at) && check.at > 0 ? new Date(check.at) : null;
   if (!source || !result || !Number.isFinite(date?.getTime())) {
     write('locator-result', t('暂无记录。请从另一台电脑或另一块屏幕移入鼠标。'));
+    logRows.delete(row);
     return;
   }
   const time = date.toLocaleTimeString(locale,{hour12:false});
   write('locator-result', [time, source, result].join(' · '));
+  logEvent(row,t('最近跨屏找鼠标'),check.at,source,result);
 }
 
 // Only render the local timestamp and a known result, never the raw event.
@@ -1776,16 +1902,155 @@ function renderPasteCheck() {
   if (Number.isSafeInteger(check.elapsedMs) && check.elapsedMs >= 0 && check.elapsedMs <= 310000)
     parts.push(check.elapsedMs + ' ms');
   info.textContent = parts.join(' · ');
+  logEvent(row,title.textContent,check.at,...parts.slice(1));
   row.append(title,info);
   get('diagnostic-rows').append(row);
 }
 
+let pointerLinkEpoch = 0;
+function clearPointerLink() {
+  ++pointerLinkEpoch;
+  get('diagnostic-pointer')?.remove();
+  get('diagnostic-fallback')?.remove();
+}
+
+function fallbackRow({lastFallback, fallbacks}) {
+  if (!Number.isSafeInteger(fallbacks) || fallbacks < 1 || !utcStamp(lastFallback?.at)) return;
+  const reason = new Map([
+    ['timeout',t('UDP 响应超时')], ['blocked',t('UDP 不可用')],
+    ['no-reply',t('未及时收到 UDP 探测回复')], ['no-probe',t('未及时收到对端 UDP 探测')]
+  ]).get(lastFallback.reason);
+  if (!reason) return;
+  const row = document.createElement('div');
+  row.id = 'diagnostic-fallback';
+  const title = document.createElement('dt'), info = document.createElement('dd');
+  title.textContent = t('上次回退到 TCP');
+  info.textContent = [localEventTime(lastFallback.at),reason].join(' · ');
+  logEvent(row,title.textContent,lastFallback.at,reason);
+  row.append(title,info);
+  return row;
+}
+
+function pointerLinkRow({transport,reason,rttMs,jitterMs,fallbacks}) {
+  const row = document.createElement('div');
+  const title = document.createElement('dt'), info = document.createElement('dd');
+  const status = document.createElement('strong');
+  row.id = 'diagnostic-pointer';
+  title.textContent = t('指针移动通道');
+  status.textContent = transport === 'probing' ? t('正在探测 UDP') : transport === 'udp' ? 'UDP' : 'TCP';
+  const reasons = {
+    blocked:t('UDP 不可用'), timeout:t('UDP 响应超时'),
+    legacy:t('双方未协商 UDP'), disabled:t('UDP 已停用'), degraded:t('UDP 连接不稳定'),
+  };
+  const parts = [];
+  if (reasons[reason]) parts.push(reasons[reason]);
+  if (rttMs !== undefined) parts.push(t('往返时间 {0} ms',rttMs));
+  if (jitterMs !== undefined) parts.push(t('抖动 {0} ms',jitterMs));
+  if (fallbacks || transport === 'udp') parts.push(t('回退到 TCP {0} 次',fallbacks));
+  const counter = n => n === undefined || (Number.isSafeInteger(n) && n >= 0 && n < 1e10);
+  if ([rttMs,jitterMs,fallbacks].every(counter))
+    logRows.set(row, [title.textContent,status.textContent,...parts].join(' · '));
+  if (rttMs !== undefined || jitterMs !== undefined) parts.push(t('网络探测值不代表端到端输入延迟。'));
+  info.append(status,document.createTextNode(parts.join(' · ')));
+  row.append(title,info);
+  return row;
+}
+
+const handoffReasons = {
+    'edge-key-held':t('触边时本机检测到键盘按键按住'),
+    'edge-button-held':t('触边时本机检测到鼠标键按住，未识别文件拖拽'),
+    'edge-policy':t('当前切屏方式、全屏或指定应用限制了推边'),
+    'edge-hook-idle':t('已收到鼠标移动，但系统鼠标钩子近期没有响应'),
+    'elevated-input':t('管理员窗口限制输入，请按 Alt + Tab 切换窗口后重试'),
+    'input-denied':t('未能发送键鼠操作，请重试'),
+    'pointer-placement':t('Windows 指针未就位，请重试'),
+    'source-reclaimed':t('切屏后检测到本机指针移动，已返回本机'),
+    'input-unavailable':t('暂时无法确认键鼠按键状态'),
+    'desktop-locked':t('本机已锁屏，未接收控制'),
+    'display-dark':t('尚未确认屏幕已亮'),
+    'peer-locked':t('对方电脑已锁屏，请先解锁'),
+    'peer-dark':t('对方屏幕未亮，请稍后再推一次'),
+    'input-resumed':t('已恢复键鼠输入'),
+    'local-state-repaired':t('已清除本机残留的按键状态'),
+    'local-button-repaired':t('已清除本机残留的鼠标按住状态'),
+    'local-input-held':t('本机键鼠仍按住，已拒绝交接'),
+    'layout-mismatch':t('两端屏幕方向未对齐或布局同步中'),
+    'no-seam':t('落点不在可切换的屏幕接缝内'),
+    'drag-not-ready':t('拖拽文件尚未就绪'),
+    'takeover-guard':t('本机仍在切屏保护期，请稍后重试'),
+    'control-sending':t('本机正在控制另一台电脑'),
+    'handoff-pending':t('本机正在切换控制，等待确认'),
+    'local-paused':t('本机已暂停键鼠共享'),
+    'peer-paused':t('对端已暂停键鼠共享'),
+    'control-locked':t('控制已锁定在本机屏幕'),
+    'peer-offline':t('对端连接已断开'),
+    'control-busy':t('当前控制被占用、锁定或暂停'),
+    'source-retreat':t('光标已离开边缘，取消交接'),
+    'source-timeout':t('对侧未及时确认交接'),
+    'source-input-held':t('交接期间按键状态改变'),
+    'source-cancel':t('本机取消了交接'),
+    'peer-return':t('对侧未接手，请查看对侧自检')
+};
+function handoffParts(check) {
+  if (!utcStamp(check?.at) || !Object.hasOwn(handoffReasons,check.reason)) return;
+  const parts = [handoffReasons[check.reason]];
+  if (check.elevated === true) parts.push(t('管理员窗口在前台'));
+  if (inputHintMessages.has(check.hint)) parts.push(inputHintMessages.get(check.hint));
+  return parts;
+}
+
+function renderHandoffRows(rows, history) {
+  // The event stream can update the latest reason or its bubble while a
+  // diagnostics request is outstanding. Never count the same refusal twice.
+  const entries = Array.isArray(history) ? history.slice(0,10) : [];
+  const live = snapshot.handoffCheck;
+  if (live && (!entries.length || live.at >= entries[0].at)) entries.unshift(live);
+  const recent = [];
+  for (const check of entries) {
+    const parts = handoffParts(check);
+    if (parts && !recent.some(item => item.at === check.at)) recent.push({at:check.at,parts});
+    if (recent.length === 10) break;
+  }
+  const [latest,...previous] = recent;
+  const list = handoffHistory.querySelector('ol');
+  handoffHistory.hidden = !previous.length;
+  if (!previous.length) handoffHistory.open = false;
+  handoffHistory.querySelector('summary').textContent = t('更早的切屏记录（{0}）',previous.length);
+  const earlier = previous.map(({at,parts}) => [localEventTime(at),...parts].join(' · '));
+  if (list.children.length !== earlier.length || earlier.some((line,i) => list.children[i].textContent !== line))
+    list.replaceChildren(...earlier.map(line => {
+      const item = document.createElement('li');
+      item.textContent = line;
+      return item;
+    }));
+
+  function add(label, entry, extra = []) {
+    const row = document.createElement('div');
+    const title = document.createElement('dt'), info = document.createElement('dd');
+    title.textContent = label;
+    info.textContent = entry ? [localEventTime(entry.at),...entry.parts].join(' · ') : t('暂无切屏受阻记录');
+    const lines = [entry ? [label,utcStamp(entry.at),...entry.parts].join(' · ') : label+' · '+info.textContent];
+    if (extra.length) {
+      lines.push(t('更早的切屏记录（{0}）',extra.length));
+      for (const {at,parts} of extra) lines.push([utcStamp(at),...parts].join(' · '));
+    }
+    logRows.set(row,lines.join('\n'));
+    row.append(title,info);
+    rows.push(row);
+  }
+  if (latest || snapshot.platform === 'windows') add(t('上次切屏诊断'),latest,previous);
+  const recovery = snapshot.handoffRecovery;
+  const parts = handoffParts(recovery);
+  if (parts) add(t('最近输入恢复'),{at:recovery.at,parts});
+}
+
 let checking = false;
 let requestVersion = 0;
-let diagnosticTimer;
+let stopDiagnosticPoll;
 
 async function loadDiagnostics(run = false) {
   const version = ++requestVersion;
+  const epoch = pointerLinkEpoch;
   if (run) {
     checking = true;
     diagnosticCheck.disabled = true;
@@ -1801,7 +2066,10 @@ async function loadDiagnostics(run = false) {
     receiveNeedsAttention = Boolean(state.receive && !['ready', 'unchecked'].includes(state.receive));
     updateDiagnosticActions();
     const rows = Object.entries(diagnosticRows).map(([check, [label, outcomes]]) => {
-      const [title, help, tone] = outcomes[state[check]] ?? [t('等待状态'), t('没有收到这一项的检测结果。')];
+      const routed = check === 'subnet' && state.subnet === 'routed' &&
+        state.reachability === 'connected' && snapshot.connection === 'online' && !snapshot.group;
+      const [title, help, tone] = routed ? [t('跨网段已连接'),t('两台电脑位于不同 IPv4 网段，当前可正常通信。'),'ready']
+        : outcomes[state[check]] ?? [t('等待状态'), t('没有收到这一项的检测结果。')];
       const row = document.createElement('div');
       const name = document.createElement('dt');
       const summary = document.createElement('dd');
@@ -1810,70 +2078,80 @@ async function loadDiagnostics(run = false) {
       status.textContent = title;
       if (tone) summary.dataset.tone = tone;
       summary.append(status, document.createTextNode(help));
+      logRows.set(row, label + ' · ' + title);
       row.append(name, summary);
       return row;
     });
+    if (state.pointerLink && epoch === pointerLinkEpoch && snapshot.connection === 'online' && !snapshot.group) {
+      const last = fallbackRow(state.pointerLink);
+      if (last) rows.unshift(last);
+      rows.unshift(pointerLinkRow(state.pointerLink));
+    }
     rows.push(get('diagnostic-locator'));
-    for (const [check,label,showEmpty] of [[snapshot.handoffCheck,t('上次切屏诊断'),snapshot.platform === 'windows'],[snapshot.handoffRecovery,t('最近输入恢复')]]) {
-      if (!check && !showEmpty) continue;
-      const reasons = {
-        'edge-key-held':t('触边时本机检测到键盘按键按住'),
-        'edge-button-held':t('触边时本机检测到鼠标键按住，未识别文件拖拽'),
-        'edge-policy':t('当前切屏方式、全屏或指定应用限制了推边'),
-        'edge-hook-idle':t('已收到鼠标移动，但系统鼠标钩子近期没有响应'),
-        'elevated-input':t('管理员窗口限制输入，请按 Alt + Tab 切换窗口后重试'),
-        'input-denied':t('未能发送键鼠操作，请重试'),
-        'pointer-placement':t('Windows 指针未就位，请重试'),
-        'source-reclaimed':t('切屏后检测到本机指针移动，已返回本机'),
-        'input-unavailable':t('暂时无法确认键鼠按键状态'),
-        'input-resumed':t('已恢复键鼠输入'),
-        'local-state-repaired':t('已清除本机残留的按键状态'),
-        'local-button-repaired':t('已清除本机残留的鼠标按住状态'),
-        'local-input-held':t('本机键鼠仍按住，已拒绝交接'),
-        'layout-mismatch':t('两端屏幕方向未对齐或布局同步中'),
-        'no-seam':t('落点不在可切换的屏幕接缝内'),
-        'drag-not-ready':t('拖拽文件尚未就绪'),
-        'control-busy':t('当前控制被占用、锁定或暂停'),
-        'source-retreat':t('光标已离开边缘，取消交接'),
-        'source-timeout':t('对侧未及时确认交接'),
-        'source-input-held':t('交接期间按键状态改变'),
-        'source-cancel':t('本机取消了交接'),
-        'peer-return':t('对侧未接手，请查看对侧自检')
-      };
-      const row=document.createElement('div');
-      const title=document.createElement('dt');
-      const info=document.createElement('dd');
-      title.textContent=label;
-      const parts = check ? [new Date(check.at).toLocaleTimeString(locale,{hour12:false}),reasons[check.reason]]
-        : [t('暂无切屏受阻记录')];
-      if (check?.elevated) parts.push(t('管理员窗口在前台'));
-      if (inputHintMessages.has(check?.hint)) parts.push(inputHintMessages.get(check.hint));
-      info.textContent=parts.join(' · ');
+    if (state.motion && Array.isArray(state.motion.values) && state.motion.values.length === 6 &&
+        state.motion.values.every(n => Number.isSafeInteger(n) && n >= 0 && n < 1e10)) {
+      const {source,values,at} = state.motion;
+      const row = document.createElement('div');
+      const title = document.createElement('dt'), info = document.createElement('dd');
+      const [a,b,c,d,e,f] = values;
+      const ms = us => (us/1000).toFixed(2)+' ms';
+      title.textContent = source === 'win' ? 'WinInput' : 'MacInput';
+      const measurement = (source === 'win'
+        ? 'Raw '+a+' · Hook '+b+' · Fallback '+c+' · Qmax '+d+' · Wait max '+ms(e)+' · Write max '+ms(f)
+        : 'N '+a+' · ≥50 ms '+b+' · Gap max '+ms(c)+' · Main max '+ms(d)+' · Post max '+ms(e));
+      info.textContent = localEventTime(at)+' · '+measurement;
+      logEvent(row,title.textContent,at,measurement);
       row.append(title,info);
       rows.push(row);
     }
+    if (snapshot.displayCheck) {
+      const {at,reason} = snapshot.displayCheck;
+      const row = document.createElement('div');
+      const title = document.createElement('dt'), info = document.createElement('dd');
+      title.textContent = t('最近本机亮屏');
+      const result = {requested:t('已请求亮屏'),lit:t('系统已报告亮屏'),failed:t('亮屏请求失败'),unconfirmed:t('尚未确认屏幕已亮')};
+      info.textContent = [localEventTime(at),result[reason]].join(' · ');
+      logEvent(row,title.textContent,at,result[reason]);
+      row.append(title,info);
+      rows.push(row);
+    }
+    renderHandoffRows(rows,state.handoffHistory);
     get('diagnostic-rows').replaceChildren(...rows);
+    renderDragCheck();
     renderPasteCheck();
     const checkedAt = state.checkedAt ? new Date(state.checkedAt) : null;
-    write('diagnostic-message', checkedAt ? t("上次检测 {0}",checkedAt.toLocaleString(locale, { hour12: false })) : '');
+    lastCheck = checkedAt ? t('上次检测 {0}',utcStamp(checkedAt.getTime())) : '';
+    readFailed = false;
+    write('diagnostic-message', checkedAt ? t('上次检测 {0}',checkedAt.toLocaleString(locale, {hour12:false})) : '');
   } catch {
-    if (version === requestVersion) write('diagnostic-message', t('暂时无法读取诊断。请核对本机后台。'));
+    if (version === requestVersion) {
+      readFailed = true;
+      handoffHistory.hidden = true;
+      clearPointerLink();
+      write('diagnostic-message', t('暂时无法读取诊断。请核对本机后台。'));
+    }
   } finally {
     if (run) {
       checking = false;
       diagnosticCheck.disabled = false;
     }
+    if (version === requestVersion && !copying) copyLog.disabled = false;
   }
 }
 
 diagnostics.addEventListener('toggle', () => {
-  clearInterval(diagnosticTimer);
+  stopDiagnosticPoll?.();
+  stopDiagnosticPoll = undefined;
+  clearPointerLink();
   if (!diagnostics.open) return;
+  copyLog.disabled = true;
   renderLocatorCheck();
+  renderDragCheck();
   renderPasteCheck();
   const tick = () => { if (!checking) void loadDiagnostics(); };
-  tick();
-  diagnosticTimer = setInterval(tick, 2500);
+  // A tray deep link can open the panel just before WebView becomes visible.
+  if (document.hidden) tick();
+  stopDiagnosticPoll = pollVisible(tick);
 });
 diagnosticCheck.addEventListener('click', () => { if (!checking) void loadDiagnostics(true); });
 

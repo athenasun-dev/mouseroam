@@ -25,7 +25,8 @@ if (process.argv[2]==='fixture') {
     }
     // Simulate the existing adapter's three loss-of-access paths. The
     // receiving Mac can decline or return, the sending Mac leaves.
-    if (cmd==='offer') console.log(line==='offer left 4331' ? 'return' : 'accepted');
+    if (cmd==='offer') console.log(line==='offer left 4331' ? 'return' :
+      line==='offer left 4334' ? 'accepted-locked' : 'accepted');
     if (line==='move 91 26') console.log('return');
     if (line==='jump-local') console.log('offer right 4333');
     if (line==='accepted') console.log('leave');
@@ -115,6 +116,13 @@ if (process.argv[2]==='fixture') {
     send('accepted');
     await wait(()=>count('leave')===departures+1,'revoked source retained control');
     assert.doesNotMatch(log,/fixture (?:move 92 27|key 6 1)\n/);
+    send('offer left 4334');
+    await wait(()=>count('accepted-locked')===1,'private lock acceptance missing');
+    send('move 91 26');
+    await wait(()=>count('return')===declines+3,'locked control did not return');
+    send('accepted-locked');
+    await result(8);
+    assert.ok(!log.includes('fixture accepted-locked'), 'peer must not assert private lock acceptance');
     assert.equal(started().length,3,'permission changes must not replace the adapter');
     console.log('PASS: pre-ACK loss, active target return, stale input rejection and active source leave on one connection');
     send('cursor-locator 1 oddWhite');

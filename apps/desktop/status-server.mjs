@@ -33,21 +33,29 @@ const typingLine = '[desktop-session] {"event":"activity","state":"typing"}';
 // Only the local adapter reports the outcome of rendering. A focus change
 // or a peer acknowledgement cannot tell us whether a frame was submitted.
 const locatorLine = /^\[native-locator\] (local|remote|return|startup) (shown|completed|interrupted|recovered|disabled|drag|cancelled|asset|window|layer|draw|position|timeout|init)$/;
-const handoffCheckLine = /^\[handoff-check\] (edge-key-held|edge-button-held|edge-policy|edge-hook-idle|local-state-repaired|local-button-repaired|local-input-held|layout-mismatch|control-busy|drag-not-ready|no-seam|source-retreat|source-timeout|source-input-held|source-cancel|peer-return|elevated-input|input-denied|pointer-placement|source-reclaimed|input-unavailable|input-resumed)$/;
+const handoffCheckLine = /^\[handoff-check\] (edge-key-held|edge-button-held|edge-policy|edge-hook-idle|local-state-repaired|local-button-repaired|local-input-held|layout-mismatch|control-busy|drag-not-ready|no-seam|source-retreat|source-timeout|source-input-held|source-cancel|peer-return|peer-locked|peer-dark|desktop-locked|display-dark|elevated-input|input-denied|pointer-placement|source-reclaimed|input-unavailable|input-resumed)$/;
+const displayDenials = new Set(['peer-locked','peer-dark']);
+const handoffRefusalLine = /^\[handoff-check\] (takeover-guard|control-sending|handoff-pending|local-paused|peer-paused|control-locked|peer-offline)$/;
+const fallbackCauses = new Set(['blocked','timeout','no-reply','no-probe']);
 const inputNoticeReasons = new Set(['elevated-input','input-denied','pointer-placement']);
-const elevatedEdgeLine = /^\[handoff-check\] (edge-key-held|edge-button-held|edge-hook-idle|input-unavailable) elevated$/;
+const elevatedEdgeLine = /^\[handoff-check\] (edge-key-held|edge-button-held|edge-hook-idle|local-input-held|input-unavailable) elevated$/;
 const inputHintResults = new Set(['pet','pointer','missed','busy','covered']);
+const tcpPointerReasons = new Set(['blocked','timeout','legacy','disabled','degraded']);
+const linkCounter = value => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff;
 // The first shortcut only stages files. A subsequent native paste is not observable here.
 const resultReasons = new Set(['ready','failed']);
-const pasteReasons = new Set([...resultReasons,'preparing','changed','excluded']);
+const fileNoticeReasons = new Set(['limit','source','space','attachment-limit']);
+const pasteReasons = new Set([...resultReasons,...fileNoticeReasons,'preparing','changed','excluded']);
 const pasteHints = new Set(['pet','pointer','missed']);
+const dragReasons = new Set(['direct','preparing','cancelled','no-release','unknown-target',
+  'partial','unavailable','full','rejected','accepted']);
 const hintLifetime = 5000;
 const preparingDelay = 1000;
 const preparationLimit = 310000;
-const nativeCommands = new Set(['/send-file', '/cancel-file', '/preview-drag', '/preview-edge-drag', '/commit-drag',
+const nativeCommands = new Set(['/send-file', '/cancel-file', '/cancel-paste', '/preview-drag', '/preview-edge-drag', '/commit-drag',
   '/cancel-drag', '/arm-drag', '/leave-drag-edge', '/stage-shell-drop', '/finish-shell-drop', '/fail-shell-drop',
-  '/file-clipboard-setting', '/copy-file-clipboard', '/paste-file-clipboard', '/paste-attachment-clipboard', '/input-control', '/paste-history-local']);
-const privateSettings = new Set(['deviceShortcuts','peerAccess','meshCache','groupRegistry','layoutProfiles', 'hostEdge', 'hostPlacement', 'controller', 'clipboardFileRefs']);
+  '/file-clipboard-setting', '/copy-file-clipboard', '/paste-file-clipboard', '/paste-attachment-clipboard', '/relay-press', '/relay-clipboard', '/relay-drag', '/cancel-relay', '/input-control', '/paste-history-local']);
+const privateSettings = new Set(['macLockBinding','deviceShortcuts','peerAccess','meshCache','groupRegistry','layoutProfiles', 'hostEdge', 'hostPlacement', 'controller', 'clipboardFileRefs']);
 const publicSettings = (values) => Object.fromEntries(Object.entries(values).filter(([key]) => !privateSettings.has(key)));
 
 // The pairing view needs direction and type only. Never put raw preferences,
@@ -107,13 +115,22 @@ function nativeRequest(request) {
   return request.headers['x-crossscreen-native'] === '1' && !request.headers.origin && !request.headers['sec-fetch-site'];
 }
 
-export function servePetFrame(request, response, pet, preferences, frownAt) {
+export function servePetFrame(request, response, pet, preferences, frownAt, waited=false) {
   const petFrame = /^\/native-pet-frame\?([01])(?:&x=(-?\d{1,3})&y=(-?\d{1,3}))?(&lift=1)?$/.exec(request.url);
   if (!petFrame) return false;
   if (!nativeRequest(request)) return response.writeHead(403).end();
   const gaze = petFrame[2] === undefined ? undefined : petFrame.slice(2,4).map(value => Math.max(-1,Math.min(1,Number(value)/100)));
-  const settings = preferences?.read();
+  const settings = preferences?.readPet?.() ?? preferences?.read();
   const visible = settings?.petVisible !== false;
+  if (visible && !waited && frownAt === undefined) {
+    const rest = pet.rest?.(gaze, Boolean(petFrame[4]));
+    if (rest) {
+      void rest.then(() => {
+        if (!response.destroyed) servePetFrame(request,response,pet,preferences,frownAt,true);
+      });
+      return true;
+    }
+  }
   response.setHeader('X-CrossScreen-Pet-Scale', settings?.petScale ?? 100);
   response.setHeader('X-CrossScreen-Pet-Visible', visible ? '1' : '0');
   const frame = visible && pet.render(!settings?.petReducedMotion && petFrame[1] === '1', gaze, Boolean(petFrame[4]), settings?.petSkin, Date.now(),
@@ -127,19 +144,31 @@ export function servePetFrame(request, response, pet, preferences, frownAt) {
   return true;
 }
 
-export async function openStatusServer({ access, shortcuts, platform, role, edge, port = 0, fileCommand, readDrag, readClipboard, textClipboard, imageClipboard,
+export async function openStatusServer({ access, shortcuts, lockControl, platform, role, edge, port = 0, fileCommand, readRelay, readDrag, readClipboard, textClipboard, imageClipboard,
   readImageClipboard = () => imageClipboard, diagnostics, openPermission, preferences, layout, joinSession, trust, pairing, controller, clipboardHistory, recordBinding, changeClipboardMode, suppressCopy, group }) {
   const session = localSession();
   function visibleSettings(values) {
     const result=publicSettings(values);
+    if (platform === 'mac' && lockControl) result.macLockControl = lockControl.read();
     if(shortcuts)result.jumpKeys=shortcuts.read(values);
     return result;
   }
-  const files = Object.fromEntries(await Promise.all(Object.entries(routes).map(async ([route, [name, type]]) => {
-    const body = await readFile(new URL(`./ui/${name}`, import.meta.url));
-    return [route, { type, body }];
-  })));
+  // Quiet login does not need any page resources. Coalesce concurrent reads
+  // of an allowlisted asset without pinning the whole UI for the session.
+  const pageReads = new Map();
   const subscribers = new Set();
+  let lastMotion, pointerLink, linkAt;
+  // Keep past refusals in this workspace's server, off the input and SSE paths.
+  // Snapshot owns the latest event, including any subsequent bubble receipt.
+  const pastHandoffs = [];
+  function withInputDiagnostics(state) {
+    if (snapshot.handoffCheck) state = {...state, handoffHistory:[snapshot.handoffCheck,...pastHandoffs]};
+    if (snapshot.connection !== 'online') return state;
+    const now = Date.now();
+    // UDP reports every two seconds. A TCP-only session may report just once.
+    if (pointerLink && pointerLink.transport !== 'tcp' && (now < linkAt || now - linkAt >= 8000)) pointerLink = undefined;
+    return {...state, ...(lastMotion && now-lastMotion.at <= 60000 && {motion:lastMotion}), ...(pointerLink && {pointerLink})};
+  }
   const nativeSubscribers = new WeakSet();
 
   // Match DesktopStatus fields only. History can exceed the native SSE line limit.
@@ -147,6 +176,11 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
     const {connection,focus,switching,edge,typing,locked,paused,peerPaused,petVisible,layout,trust,transfer} = snapshot;
     const state = {connection,focus,switching,edge,typing,locked,paused,peerPaused,petVisible,attachmentNotice,
       layout: layout && {phase:layout.phase}, trust: trust && {peerName:trust.peerName}};
+    const alert = currentInputNotice();
+    if (platform === 'mac' && displayDenials.has(alert?.reason)) {
+      state.inputNotice = alert.reason;
+      state.inputNoticeAt = alert.at;
+    }
     if (notice) {
       state.attachmentNoticeAt = notice.at;
       state.attachmentRevision = notice.revision;
@@ -155,6 +189,7 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       const {id,direction,state:phase,reason,recovering,fileCount,filesCompleted,awaitingShell,sourceStall} = transfer;
       state.transfer = {id,direction,state:phase,reason,recovering,fileCount,filesCompleted,awaitingShell,sourceStall};
     }
+    if (platform === 'mac' && hasPaste()) state.pasteTasks = pasteProgress();
     return `data: ${JSON.stringify(state)}\n\n`;
   }
   const pet = createPetState();
@@ -167,7 +202,7 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
     ...(trust && { trust: trust.initial }),
     ...(pairing && { pairing: { phase: 'idle' } }) };
   pet.update(snapshot);
-  let quietTimer, pasteTimer, pendingHint, hintTimer;
+  let quietTimer, pasteTimer, pendingHint, hintTimer, dragTimer;
   let lastWindowsBubble = 0, windowsBubbleUntil = 0;
   let nativeFocus, crossings=0, receipt;
   // The Windows pet polls a short-lived notice. Never replay a historical
@@ -175,13 +210,34 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
   let inputNotice, nextGenericNotice = 0, lastCheckAt = 0;
   const currentInputNotice = () => inputNotice && performance.now() < inputNotice.until ? inputNotice : undefined;
   function canNotifyInput() {
-    return platform === 'windows' && snapshot.connection === 'online' && !snapshot.paused && !snapshot.peerPaused &&
+    return (platform === 'windows' || platform === 'mac') && snapshot.connection === 'online' && !snapshot.paused && !snapshot.peerPaused &&
       !['preparing', 'waiting', 'sending', 'receiving', 'placing'].includes(snapshot.transfer?.state) &&
       snapshot.pasteCheck?.reason !== 'preparing';
   }
 
   let transferHistory;
   const running = new Map();
+  // A receiver creates these IDs locally. Never arm a cancel button for an
+  // outgoing job, a drag, an attachment, or a completed transfer.
+  function directPaste(task) {
+    return task?.directPaste === true && task.direction === 'incoming' &&
+      ['preparing','waiting','receiving'].includes(task.state) &&
+      /^[a-f0-9]{32}$/.test(task.id);
+  }
+  function hasPaste() {
+    // "locked" pins pointer focus. Native clients separately check OS screen lock.
+    return snapshot.connection === 'online' && snapshot.activeTransfers?.some(directPaste);
+  }
+  function pasteProgress() {
+    if (!hasPaste()) return [];
+    const bytes = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+    return snapshot.activeTransfers.filter(directPaste).slice(0,8).map(task => ({
+      id:task.id, bytes:bytes(task.bytes), total:bytes(task.total), bytesPerSecond:bytes(task.bytesPerSecond),
+      fileCount:bytes(task.fileCount) || 1,
+      name:typeof task.name === 'string' && !/[\x00-\x1f\\/\x7f]/.test(task.name) &&
+        Buffer.byteLength(task.name) <= 200 ? task.name : ''
+    }));
+  }
   const samples = new Map();
   function withRate(task) {
     const now = performance.now();
@@ -219,7 +275,14 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
 
   function publish(changes, { uiOnly = false } = {}) {
     snapshot = { ...snapshot, ...changes, ...(diagnostics && {trial:{input:diagnostics.adapter?.(),crossings,receipt}}) };
+    if (snapshot.connection !== 'online' || snapshot.paused || snapshot.peerPaused) lastMotion = undefined;
+    if (snapshot.connection !== 'online' || snapshot.group) pointerLink = undefined;
     if (inputNotice && !canNotifyInput()) inputNotice = undefined;
+    if (displayDenials.has(inputNotice?.reason) && snapshot.focus === 'peer') inputNotice = undefined;
+    if (snapshot.connection !== 'online' && snapshot.dragCheck) {
+      clearTimeout(dragTimer);
+      delete snapshot.dragCheck;
+    }
     if (snapshot.connection !== 'online' && snapshot.pasteCheck) {
       clearTimeout(pasteTimer);
       forgetHint();
@@ -316,10 +379,27 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       || request.headers['content-type'] !== 'application/json') {
       return response.writeHead(403).end();
     }
-    const payload = await readLocalObject(request,response,32768);
+    const fileList = ['/copy-file-clipboard','/send-file','/preview-drag','/preview-edge-drag'].includes(request.url);
+    const payload = await readLocalObject(request,response,fileList ? 256*1024 : 32768);
     if (!payload) return;
     try {
-      if (request.url === '/paste-attachment-clipboard') {
+      if (request.url === '/copy-file-clipboard' && Object.hasOwn(payload,'failure') &&
+          (Object.keys(payload).length !== 2 || !Array.isArray(payload.paths) || payload.paths.length !== 0 ||
+            !['source','limit'].includes(payload.failure))) return response.writeHead(400).end();
+      if (request.url === '/cancel-paste') {
+        if (Object.keys(payload).length !== 1 || typeof payload.id !== 'string' || !/^[a-f0-9]{32}$/.test(payload.id))
+          return response.writeHead(400).end();
+        if (!hasPaste() || !directPaste(running.get(payload.id))) return response.writeHead(409).end();
+        await fileCommand('/cancel-file', {id:payload.id});
+        return response.writeHead(202,{'Cache-Control':'no-store'}).end();
+      }
+      if (request.url === '/relay-press' || request.url === '/cancel-relay') {
+        const press = request.url === '/relay-press';
+        if (Object.keys(payload).length !== (press ? 2 : 1) || typeof payload.id !== 'string' ||
+            !/^[a-f0-9]{32}$/.test(payload.id) || (press && !Number.isSafeInteger(payload.sequence)))
+          return response.writeHead(400).end();
+      }
+      if (['/paste-attachment-clipboard','/relay-clipboard','/relay-drag'].includes(request.url)) {
         if (Object.keys(payload).length !== 1 || typeof payload.id !== 'string' ||
             !/^[a-f0-9]{32}$/.test(payload.id)) return response.writeHead(400).end();
         const abort = new AbortController();
@@ -338,6 +418,12 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
         return response.writeHead(403).end();
       }
       if(settings && shortcuts && payload?.key==='jumpKeys') task=visibleSettings(await shortcuts.save(payload.value));
+      else if (settings && payload?.key === 'macLockControl') {
+        if (platform !== 'mac' || !lockControl || !session || pageHeader || !nativeRequest(request)
+          || typeof payload.value !== 'boolean' || Object.keys(payload).length !== 2)
+          return response.writeHead(403).end();
+        task = visibleSettings(await lockControl.set(payload.value));
+      }
       else if (permissions) task=await access(payload);
       else if (grouping) task = await group().request(payload);
       else if (settings) {
@@ -362,7 +448,7 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       else if (history && payload?.action === 'clear') task = group?.()?.active() ? await group().request({action:'clear'}) : await clipboardHistory.resetGroup();
       else if (history && ['windows','mac'].includes(platform) && payload?.action === 'open') { clipboardHistory.open(); task = {}; }
       else if (history) task = await clipboardHistory.select(payload?.id, ['windows','mac'].includes(platform) ? payload?.popup : undefined);
-      else if (request.url === '/copy-file-clipboard' && (payload?.path || payload?.paths?.length) && suppressCopy?.()) task = {};
+      else if (request.url === '/copy-file-clipboard' && (payload?.path || payload?.paths?.length || payload.failure) && suppressCopy?.()) task = {};
       else if (recovering) {
         if (payload.confirmed !== true || Object.keys(payload).length !== 1) return response.writeHead(400).end();
         task = await trust.recover();
@@ -376,7 +462,10 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
     } catch (error) {
       if (response.destroyed) return;
       const reason = error.reason ?? 'source';
-      const code = { busy: 409, 'rate-limited': 429, offline: 503, 'settings-unavailable': 503 }[reason] ?? 400;
+      if (request.url === '/paste-file-clipboard' && reason === 'cancelled') return response.writeHead(204).end();
+      const code = request.url === '/copy-file-clipboard' && reason === 'source' ? 422
+        : request.url === '/paste-file-clipboard' && reason === 'full' ? 507
+        : { limit:413, busy: 409, 'rate-limited': 429, offline: 503, 'settings-unavailable': 503 }[reason] ?? 400;
       response.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ reason }));
     }
   }
@@ -486,7 +575,7 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       return response.writeHead(403).end();
     }
     if (request.url === '/native-input-hint' && request.method === 'POST') {
-      if (platform !== 'windows' || !nativeRequest(request) || request.headers['content-type'] !== 'application/json')
+      if (!['windows','mac'].includes(platform) || !nativeRequest(request) || request.headers['content-type'] !== 'application/json')
         return response.writeHead(403).end();
       const data = await readLocalObject(request,response,80);
       if (!data) return;
@@ -499,12 +588,24 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       // The native window decides which screen actually contains a visible pet.
       // React only to a successful paint. A re-anchor cannot replay the face.
       if (data.hint !== 'pet') active.frownAt = undefined;
-      else if (active.reason === 'elevated-input' && !active.reacted && snapshot.petVisible !== false &&
+      else if ((active.reason === 'elevated-input' || active.reason === 'peer-locked') && !active.reacted && snapshot.petVisible !== false &&
                !snapshot.switching && snapshot.focus === 'local') {
         active.reacted = true;
         active.frownAt = performance.now();
       }
       publish({handoffCheck:{...entry,hint:data.hint}}, {uiOnly:true});
+      return response.writeHead(202).end();
+    }
+    if (request.url === '/native-drag-diagnostic' && request.method === 'POST') {
+      if (!nativeRequest(request) || request.headers['content-type'] !== 'application/json')
+        return response.writeHead(403).end();
+      const data = await readLocalObject(request,response,80);
+      if (!data) return;
+      if (Object.keys(data).length !== 1 || !dragReasons.has(data.reason)) return response.writeHead(400).end();
+      if (snapshot.connection !== 'online') return response.writeHead(409).end();
+      clearTimeout(dragTimer);
+      publish({dragCheck:{reason:data.reason, at:Date.now()}}, {uiOnly:true});
+      dragTimer = setTimeout(() => publish({dragCheck:undefined},{uiOnly:true}), 600_000).unref();
       return response.writeHead(202).end();
     }
     if (request.url === '/native-paste-check' && request.method === 'POST') {
@@ -549,11 +650,13 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       if (!pasteReasons.has(data.reason) || (count !== 1 &&
           !(count === 2 && resultReasons.has(data.reason) && pasteHints.has(data.hint))))
         return response.writeHead(400).end();
-      return response.writeHead(reportPaste(data.reason,data.hint) ? 202 : 409).end();
+      if (!reportPaste(data.reason,data.hint)) return response.writeHead(409).end();
+      if (platform === 'mac' && fileNoticeReasons.has(data.reason)) notifyNative({reason:data.reason,at:snapshot.pasteCheck.at});
+      return response.writeHead(202).end();
     }
     if (request.url === '/diagnostics' && request.method === 'GET') {
       if (!diagnostics) return response.writeHead(404).end();
-      return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(diagnostics.read()));
+      return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(withInputDiagnostics(diagnostics.read())));
     }
     if (request.url === '/settings' && request.method === 'GET') {
       if (!preferences) return response.writeHead(404).end();
@@ -594,7 +697,7 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
         return response.writeHead(403).end();
       }
       void diagnostics.check().then((state) => {
-        response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(state));
+        response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(withInputDiagnostics(state)));
       }).catch(() => { if (!response.destroyed) response.writeHead(500).end(); });
       return;
     }
@@ -633,21 +736,35 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       return response.writeHead(200, { 'Content-Type': 'application/octet-stream' })
         .end(next ? Buffer.concat([Buffer.from(`${next.kind}${next.popup ? ":"+next.popup : ""}\n`), next.content]) : undefined);
     }
+    if (request.url === '/native-paste-progress') {
+      if (!nativeRequest(request)) return response.writeHead(403).end();
+      const lines = pasteProgress().map(t => [t.id,t.bytes,t.total,t.bytesPerSecond,t.fileCount,t.name].join(' ')+'\n');
+      return response.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'}).end(lines.join(''));
+    }
     if (request.url === '/native-finder-paste') {
       if (!readClipboard || !nativeRequest(request)) return response.writeHead(403).end();
-      const { enabled, file } = readClipboard();
+      const { enabled, file, failure } = readClipboard();
       const blocked = Boolean(textClipboard?.read().incoming || readImageClipboard()?.read().incoming);
       return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-        .end(JSON.stringify({ enabled, id: file?.id ?? null, blocked, ...(file?.folder && {folder:true}) }));
+        .end(JSON.stringify({ enabled, id: file?.id ?? failure?.id ?? null, blocked, ...(file?.folder && {folder:true}),
+          ...(failure && {failure:failure.reason}) }));
+    }
+    if (request.url === '/native-relay-state' || request.url === '/native-relay-press') {
+      if (!readRelay || !nativeRequest(request)) return response.writeHead(403).end();
+      const press = request.url === '/native-relay-press';
+      return response.writeHead(200, { 'Content-Type': press ? 'application/json' : 'text/plain; charset=utf-8',
+        'Cache-Control':'no-store' }).end(press ? JSON.stringify(readRelay(true)) : readRelay(false));
     }
     if (request.url === '/native-file-clipboard' || request.url === '/native-file-clipboard-text') {
       if (!readClipboard || !nativeRequest(request)) return response.writeHead(403).end();
       const clipboard = readClipboard();
       if (request.url === '/native-file-clipboard-text') {
-        const { enabled, file } = clipboard;
+        const { enabled, file, failure } = clipboard;
+        response.setHeader('X-MR-Count', String(file?.count ?? (file ? 1 : 0)));
         const name = file?.count ? `${file.count} 个文件` : file?.name;
         return response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
-          .end(`${Number(enabled)}\n${file ? `${file.id}\n${file.size}\n${file.folder?2:0}\n${name}` : ''}`);
+          .end(`${Number(enabled)}\n${file ? `${file.id}\n${file.size}\n${file.folder?2:0}\n${name}` :
+            failure ? `!${failure.reason} ${failure.id}` : ''}`);
       }
       return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(clipboard));
     }
@@ -679,6 +796,20 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(snapshot));
     }
     if (['/native-state', '/native-state-v3', '/native-state-v4', '/native-state-v5', '/native-state-v6', '/native-state-v7'].includes(request.url)) {
+      if (request.url === '/native-state-v7' && nativeRequest(request)) {
+        if (hasPaste()) response.setHeader('X-MR-Paste','1');
+        if (readDrag && !readDrag()) response.setHeader('X-MR-No-Drag','1');
+        // One poll only. Never consume a history command or put clipboard contents in headers.
+        if (request.headers['x-mr-check-clipboard'] === '1' && clipboardHistory?.hasSelection?.() === false) {
+          const files = readClipboard?.();
+          const text = textClipboard?.read();
+          const image = readImageClipboard()?.read();
+          if (files && !files.file && !files.failure && text && !text.incoming && image && !image.incoming &&
+              [files, text, image].every(item => typeof item.enabled === 'boolean')) {
+            response.setHeader('X-MR-Idle-Clipboard', [files, text, image].map(item => Number(item.enabled)).join(''));
+          }
+        }
+      }
       const { connection, focus, switching, typing, locked, paused, peerPaused, transfer } = snapshot;
       const base = `${connection} ${focus ?? 'none'} ${Number(switching)} ${Number(typing)} ${Number(locked)}`;
       const pause = `${Number(paused)} ${Number(peerPaused)}`;
@@ -696,9 +827,14 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       return response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
         .end(`${version}\n`);
     }
-    const file = Object.hasOwn(files, request.url) && files[request.url];
+    const file = Object.hasOwn(routes, request.url) && routes[request.url];
     if (!file) return response.writeHead(404).end();
-    return response.writeHead(200, { 'Content-Type': file.type }).end(file.body);
+    const [name, type] = file;
+    if (!pageReads.has(name)) {
+      pageReads.set(name, readFile(new URL(`./ui/${name}`, import.meta.url)).finally(() => pageReads.delete(name)));
+    }
+    const body = await pageReads.get(name);
+    return response.writeHead(200, { 'Content-Type': type }).end(body);
   }
   const server = http.createServer((request,response) => {
     void handle(request,response).catch(() => {
@@ -789,6 +925,32 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
       const state = snapshot.connection === 'starting' && phase !== 'connected' ? { connection: 'waiting' } : {};
       publish({ ...state, join: { phase, reason } });
     },
+    recordPointerLink(message) {
+      if (message?.type !== 'pointer:link') return;
+      const {transport,reason,rttMs,jitterMs,fallbacks} = message;
+      if (transport === 'off' || reason === 'group' || snapshot.connection !== 'online' || snapshot.group) {
+        pointerLink = undefined;
+        return;
+      }
+      if (!linkCounter(fallbacks) || !(transport === 'udp' && reason === 'ready' ||
+          transport === 'probing' && reason === 'probing' || transport === 'tcp' && tcpPointerReasons.has(reason))) return;
+      pointerLink = {transport,reason,fallbacks};
+      const last = message.lastFallback;
+      if (transport !== 'probing' && fallbacks > 0 && fallbackCauses.has(last?.reason) &&
+          Number.isSafeInteger(last.at) && last.at > 0 && last.at <= 8640000000000000)
+        pointerLink.lastFallback = {at:last.at, reason:last.reason};
+      if (transport === 'udp') {
+        if (linkCounter(rttMs)) pointerLink.rttMs = rttMs;
+        if (linkCounter(jitterMs)) pointerLink.jitterMs = jitterMs;
+      }
+      linkAt = Date.now();
+    },
+    recordMotion({source,values}) {
+      if (process.env.MOUSEROAM_MOTION_STATS !== '1' || snapshot.connection !== 'online' ||
+          source !== (platform==='mac' ? 'mac' : 'win') || !Array.isArray(values) || values.length !== 6 ||
+          !values.every(value => Number.isSafeInteger(value) && value >= 0 && value < 1e10)) return;
+      lastMotion = {source,values,at:Date.now()};
+    },
     observe(line) {
       if (snapshot.trust?.phase === 'revoked' || snapshot.trust?.phase === 'unavailable') return;
       const locator = locatorLine.exec(line);
@@ -801,7 +963,12 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
         return;
       }
       const elevated = platform === 'windows' && elevatedEdgeLine.exec(line);
-      const check = elevated || handoffCheckLine.exec(line);
+      const display = /^\[display-check\] (requested|lit|unconfirmed|failed)$/.exec(line);
+      if (display) {
+        if (snapshot.connection === 'online') publish({displayCheck:{at:Date.now(),reason:display[1]}},{uiOnly:true});
+        return;
+      }
+      const check = elevated || handoffCheckLine.exec(line) || handoffRefusalLine.exec(line);
       if (line==='[input-state] clear') { publish({inputHeld:false}); return; }
       if (check) {
         const reason = check[1], entry = {reason,at:Math.max(Date.now(),lastCheckAt)};
@@ -816,7 +983,11 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
         entry.at = lastCheckAt = Math.max(entry.at,lastCheckAt + 1);
         const notice = elevated ? 'elevated-input' : reason;
         if (elevated) entry.elevated = true;
-        if (platform === 'windows' && inputNoticeReasons.has(notice) && canNotifyInput()) {
+        if (displayDenials.has(notice) && canNotifyInput()) {
+          entry.hint = 'unconfirmed';
+          const reacted = currentInputNotice()?.reason === notice && inputNotice.reacted;
+          inputNotice = {reason:notice,at:entry.at,until:performance.now()+3500,reacted};
+        } else if (platform === 'windows' && inputNoticeReasons.has(notice) && canNotifyInput()) {
           const now = performance.now();
           // The adapter already coalesces repeated pushes. Each new blocked
           // attempt refreshes the same bubble, even after a generic error.
@@ -832,7 +1003,11 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
           entry.hint = 'busy';
         }
         const held = ['edge-key-held','edge-button-held','local-input-held'].includes(reason);
-        publish({handoffCheck:entry, ...(held && {inputHeld:true})});
+        if (snapshot.handoffCheck) {
+          pastHandoffs.unshift(snapshot.handoffCheck);
+          if (pastHandoffs.length > 9) pastHandoffs.pop();
+        }
+        publish({handoffCheck:entry, ...(held && {inputHeld:true})},{uiOnly:!displayDenials.has(notice)});
         return;
       }
       const handoff = /^\[native-handoff\] (landed|first-motion|source-left|returned) (\d{1,8})$/.exec(line);
@@ -870,15 +1045,20 @@ export async function openStatusServer({ access, shortcuts, platform, role, edge
     },
     petInput(line) { pet.input(line); },
     petActivity(tookOver = false) {
+      // Concurrent local mice keep claiming focus even when no key or
+      // gaze changes. Do not park a frame across those activity samples.
+      pet.activity();
       if (petFocus.activity(tookOver)) updatePet();
     },
     peerPetActivity() {
+      if (!snapshot.switching) pet.activity();
       if (!snapshot.switching && petFocus.peer()) updatePet();
     },
     resetPetFocus() { petFocus.reset(); updatePet(); },
     close() {
       petFocus.reset();
       pet.close();
+      clearTimeout(dragTimer);
       forgetHint();
       clearTimeout(pasteTimer);
       clearInterval(heartbeat);

@@ -24,7 +24,8 @@ const snapshot = {
   trust:{phase:'trusted', peerName:data.peer}, controller:{owner:'peer', free:true, active:true},
   trial:{input:'ready',crossings:0}, layout:{edge:'right', phase:'ready', offset:0}, petVisible:true,
   transfer:{id:'fixture', state:'sending', name:data.file, total:16384, bytes:8192, direction:'outgoing'},
-  handoffCheck:{reason:'elevated-input',at:1000000000,hint:'pet'},
+  handoffCheck:{reason:'elevated-input',at:Date.UTC(2026,11,30),hint:'pet'},
+  displayCheck:{reason:'lit',at:999999999},
   handoffRecovery:{reason:'input-resumed',at:1000005000},
   pasteCheck:{reason:'preparing',at:Date.now(),detail:'private-fixture-detail'},
   screens:{local:[[0,0,2560,1440],[682,1440,1512,982]], peer:[[0,0,1920,1080]],
@@ -58,7 +59,7 @@ async function inspect() {
         errors.push(label+' page width '+scroll.scrollWidth+'/'+scroll.clientWidth);
       if (name === 'mine' && innerWidth === 920 && scroll.scrollHeight > scroll.clientHeight + 2)
         errors.push(label+' unexpected scrollbar '+scroll.scrollHeight+'/'+scroll.clientHeight);
-      const fields = document.querySelectorAll('button, label, legend, p, h1, h2, h3, a, .shortcut, fieldset, .menu-links, .history-chord, #edge-settings, .detail-heading, nav, #diagnostic-paste dt, #diagnostic-paste dd, #diagnostic-locator dt, #locator-result');
+      const fields = document.querySelectorAll('button, label, legend, p, h1, h2, h3, a, .shortcut, fieldset, .menu-links, .history-chord, #edge-settings, .detail-heading, nav, #diagnostic-paste dt, #diagnostic-paste dd, #diagnostic-locator dt, #locator-result, #diagnostic-drag dt, #diagnostic-drag dd');
       for (const field of fields) {
         if (!visible(field)) continue;
         const rect = field.getBoundingClientRect();
@@ -331,10 +332,25 @@ async function inspect() {
       const toggle = $('login-item');
       const answer = detail => window.dispatchEvent(new CustomEvent('mouseroam-login',{detail}));
       window.chrome = {webview:{postMessage:command=>commands.push(command)}};
+      check(!visible($('mac-lock-setting')), 'Mac control hidden without host');
+      // Keep the JS wrapper alive across the asynchronous preferences read.
+      // A replacement WK wrapper does not carry the fixture's own property.
+      const mockHandlers = window.webkit.messageHandlers;
+      Object.defineProperty(mockHandlers, 'launch', {value:window.chrome.webview, configurable:true});
       await navigate('.menu-links [data-page=general] i','general','general');
       check(document.querySelector('.detail-heading h2').textContent === expected.general, 'general heading');
       check(visible($('language')) && toggle.disabled && !visible(toggle), 'no guessed startup state');
       check(commands.join() === 'login-get', 'opening general must not write');
+      const lockToggle=$('mac-lock-control');
+      await until(()=>visible(lockToggle) && !lockToggle.disabled,'Mac lock option');
+      check(!lockToggle.checked,'locked control defaults off');
+      lockToggle.click();
+      check(commands.at(-1)==='mac-lock-on' && !lockToggle.checked && lockToggle.disabled,'wait for owner');
+      window.dispatchEvent(new CustomEvent('mouseroam-lock',{detail:false}));
+      await until(()=>!lockToggle.disabled,'cancel owner verification');
+      check(!lockToggle.checked && $('mac-lock-state').textContent,'denied opt-in stays off');
+      check(window.webkit.messageHandlers.launch === mockHandlers.launch, 'native test bridge retained');
+      delete mockHandlers.launch;
       answer('off');
       check(visible(toggle) && !toggle.disabled && !toggle.checked, 'startup off');
       check(toggle.labels[0].textContent === expected.login,'startup label');
@@ -376,6 +392,9 @@ async function inspect() {
       await until(() => paste()?.previousElementSibling?.querySelector('dt')?.textContent === expected.recovery, 'diagnostics');
       const recovery = paste().previousElementSibling;
       const handoff = recovery.previousElementSibling;
+      const display = handoff.previousElementSibling;
+      check(display.querySelector('dt').textContent === expected.wake &&
+          display.querySelector('dd').textContent.endsWith(' · '+expected.lit), 'display confirmation');
       check(handoff.querySelector('dt').textContent === expected.handoff, 'switch diagnostic preserved');
       check(handoff.querySelector('dd').textContent.endsWith(' · '+expected.elevated+' · '+expected.painted), 'elevated window and hint receipt');
       check(recovery.querySelector('dd').textContent.endsWith(' · '+expected.resumed), 'input recovery diagnostic');
@@ -397,6 +416,17 @@ async function inspect() {
       check(paste().querySelector('dt').textContent === expected.paste, 'paste diagnostic label');
       check(paste().querySelector('dd').textContent.endsWith(' · '+expected.preparing), 'attachment preparation result');
       check(!paste().textContent.includes('private-fixture-detail'), 'private paste diagnostic detail');
+      for (const [reason,label] of [['unknown-target',expected.unknownDrop],['preparing',expected.dragPreparing],['invalid',null]]) {
+        await fetch('/fixture/drag-result',{method:'POST',body:JSON.stringify({reason,at,detail:'private-fixture-detail'})});
+        const row = () => $('diagnostic-drag');
+        await until(() => label ? row()?.querySelector('dd')?.textContent.endsWith(' · '+label) : !row(), 'drag outcome '+reason);
+        if (label) {
+          check(row().querySelector('dt').textContent === expected.dragTitle, 'drag label');
+          check(!row().textContent.includes('private-fixture-detail'), 'private drag data');
+          check(document.querySelectorAll('#diagnostic-drag').length === 1, 'duplicate drag row');
+          measure('drag-'+reason);
+        }
+      }
       await fetch('/fixture/paste-unknown',{method:'POST'});
       await until(() => !paste(),'unknown paste diagnostic');
       await fetch('/fixture/paste-excluded',{method:'POST'});
@@ -409,6 +439,47 @@ async function inspect() {
       await until(() => paste()?.textContent.endsWith(expected.pet+' · 127 ms'), 'same hint moved to pet');
       check(!paste().textContent.includes('private-fixture-detail'), 'no private context in hint');
       measure('diagnostics');
+      const copy = $('diagnostic-copy');
+      const copiedReply = (id,ok) => window.dispatchEvent(new CustomEvent('mouseroam-diagnostic-copy',{detail:{id,ok}}));
+      check(visible(copy) && copy.textContent === expected.copyLog, 'localized copy action');
+      const prior = $('handoff-history');
+      check(!prior.hidden && !prior.open && prior.querySelectorAll('li').length === 9,'bounded collapsed handoff history');
+      prior.querySelector('summary').click();
+      check(prior.open && prior.textContent.includes(expected.guard),'previous refusals expand');
+      measure('expanded-handoffs');
+      prior.querySelector('summary').click();
+      const oldCount = commands.length;
+      const privateRow = document.createElement('div');
+      privateRow.textContent = 'private-fixture-detail';
+      $('diagnostic-rows').append(privateRow);
+      copy.click();
+      copy.click();
+      check(copy.disabled && commands.length === oldCount+1, 'one desktop request');
+      const request = commands.at(-1);
+      const id = request.split(':')[1];
+      check(/^diagnostic-copy:[a-f0-9]{16}:MouseRoam v/.test(request), 'version and id');
+      check(request.includes('macOS') && request.includes('UDP') && request.includes('16 ms') &&
+        request.includes('5 ms') && request.includes(expected.fallbacks), 'transport metrics');
+      for (const field of [expected.guard,expected.prior,expected.noReply,expected.routed,
+          '2026-12-30 00:00:00.000 UTC','2026-12-29 23:59:59.999 UTC','2026-12-29 23:59:50.000 UTC'])
+        check(request.includes(field),'cross-device summary missing '+field);
+      check(request.split('2026-12-30 00:00:00.000 UTC').length === 2,'latest handoff copied once');
+      check(!request.includes('2026-12-29 23:59:59.990 UTC'),'older handoff removed');
+      check(request.length < 8192 && new TextEncoder().encode(request).length < 16384,'shared text limit');
+      for (const part of [expected.ready,expected.elevated,expected.handoff,expected.recovery,expected.lit,'127 ms'])
+        check(request.includes(part),'missing diagnostic '+part);
+      for (const secret of [data.address,'private-fixture-detail','private-file.txt','private-device','private-text'])
+        check(!request.includes(secret),'unsafe diagnostic field');
+      privateRow.remove();
+      copiedReply('stale',true);
+      check(copy.disabled,'stale acknowledgement');
+      copiedReply(id,true);
+      await until(()=>!copy.disabled && copy.textContent === expected.copied,'copy feedback');
+      measure('diagnostic-copied');
+      copy.click();
+      copiedReply(commands.at(-1).split(':')[1],false);
+      await until(()=>!copy.disabled && copy.textContent === expected.copyFailed,'copy failure');
+      measure('diagnostic-failure');
       await fetch('/fixture/paste-expired',{method:'POST'});
       await until(() => !paste(),'expired paste diagnostic');
       await page('pet-settings','coats');
@@ -490,6 +561,11 @@ const host = createServer(async (req,res) => {
         unknown:t('未能读取共享范围，请先检查剪贴板设置。'),
         privateOnce:t('下一次可共享的复制仅保留在本机，随后自动恢复共享。'),
         paste:t('最近文件粘贴'), handoff:t('上次切屏诊断'), preparing:t('正在准备附件…'),
+        copyLog:t('复制日志'), copied:t('已复制'), copyFailed:t('复制失败，请重试'), fallbacks:t('回退到 TCP {0} 次').replace('{0}','10'),
+        guard:t('本机仍在切屏保护期，请稍后重试'), prior:t('更早的切屏记录（{0}）').replace('{0}','9'),
+        noReply:t('未及时收到 UDP 探测回复'),routed:t('跨网段已连接'),
+        wake:t('最近本机亮屏'), lit:t('系统已报告亮屏'),
+        dragTitle:t('最近文件拖放'), unknownDrop:t('无法确认落点，请改用复制粘贴'), dragPreparing:t('已松手，开始准备文件'),
         recovery:t('最近输入恢复'), elevated:t('管理员窗口限制输入，请按 Alt + Tab 切换窗口后重试'), resumed:t('已恢复键鼠输入'),
         painted:t('已在桌宠旁绘制提示'),
         ready:t('附件已就绪，请在目标位置粘贴。'),excluded:t('当前应用使用系统粘贴。'),
@@ -630,6 +706,10 @@ const host = createServer(async (req,res) => {
       activeTransfers:dropped?[]:[{...snapshot.transfer,id:'edge',edgeDrag:true}]})+'\n\n');
     return send({});
   }
+  if (path === '/fixture/drag-result') {
+    events.write('data: '+JSON.stringify({...snapshot,dragCheck:JSON.parse(content)})+'\n\n');
+    return send({});
+  }
   if (path === '/fixture/locator') {
     events.write('data: '+JSON.stringify({...snapshot,cursorLocator:JSON.parse(content)})+'\n\n');
     return send({});
@@ -673,10 +753,17 @@ const host = createServer(async (req,res) => {
       assert.equal(key,'jumpKeys');assert.equal(value.id,'hub');assert.equal(value.scope,'test');
       if(value.chord){assert.deepEqual(value.chord,{mask:5,key:13});keys.push({id:'hub',...value.chord});}
     }
-    return send({deskName:data.desk,excludedApps:[data.app],cursorLocator,jumpKeys:{scope:'test',keys}});
+    return send({deskName:data.desk,excludedApps:[data.app],cursorLocator,jumpKeys:{scope:'test',keys},
+      macLockControl:{available:true,enabled:false}});
   }
-  if (path === '/diagnostics') return send({network:'ready',adapter:'input-monitoring',discovery:'ready',
-    reachability:'connected',subnet:'same',transport:'connected',pairing:'verified',receive:'ready'});
+  if (path === '/diagnostics') return send({network:'available',adapter:'input-monitoring',discovery:'connected',
+    pointerLink:{transport:'udp',reason:'ready',rttMs:16,jitterMs:5,fallbacks:10,
+      lastFallback:{reason:'no-reply',at:Date.UTC(2026,11,30)-10000,detail:'private-fixture-detail'}},
+    handoffHistory:[snapshot.handoffCheck,...['takeover-guard','control-sending','handoff-pending','local-paused',
+      'peer-paused','control-locked','peer-offline','source-timeout','control-busy','source-cancel']
+      .map((reason,i)=>({at:Date.UTC(2026,11,30)-1-i,reason,detail:'private-fixture-detail'}))],
+    address:data.address,name:'private-device',file:'private-file.txt',text:'private-text',
+    reachability:'connected',subnet:'routed',transport:'connected',pairing:'verified',receive:'ready'});
   if (path === '/access') return send({control:true,text:true,files:true});
   const file = path === '/' ? ['first','setup'].includes(phase) ? 'desktop-setup.html' : 'index.html' : path.slice(1);
   if (!/^[a-zA-Z0-9-]+\.(mjs|css|html|png|jpg)$/.test(file)) return res.writeHead(404).end();

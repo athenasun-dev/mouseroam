@@ -2,7 +2,7 @@
 import {signGrant,verifyGrant} from './mesh-grant.mjs';
 import {openCache,sealCache,offlinePlan} from './mesh-cache.mjs';
 import {meshCoordinator} from './mesh-coordinator.mjs';
-import {meshControl} from './mesh-control.mjs';
+import {meshControl,rejection,replyLine} from './mesh-control.mjs';
 import {meshLink} from './mesh-links.mjs';
 import {meshRoaming} from './mesh-roaming.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -262,7 +262,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       if(!links.get(to)?.ready || !permits(to,'control'))to=undefined;
       if(to)previous=to;
     }
-    if(line==='return' || line==='leave')links.get(control.state()?.peer)?.jobs.resetDragPreview();
+    if(rejection(line).line==='return' || line==='leave')links.get(control.state()?.peer)?.jobs.resetDragPreview();
     control.local(line,to,placement);
   }
   const members = () => ipc({type:'group:members',members:[...records.values()],withdrawn:[...withdrawn]});
@@ -439,7 +439,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
     requested=to!==owner ? {to,until:Date.now()+800} : undefined;
     if (requested) send(owner,{type:'jump'});
   }
-  function routeInput(id,line,point) {
+  function routeInput(id,line,point,display) {
     if (typeof line!=='string' || !online(owner) || !online(id) || saving) return;
     if (id===owner && /^group-jump [0-8]$/.test(line)) {
       const slot=Number(line.at(-1));
@@ -469,7 +469,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       clearTimeout(timer);
       switching=undefined;
       focus=owner;
-      send(owner,{type:'native',line:'return'});
+      send(owner,{type:'native',...rejection(replyLine({line,display}))});
       publish();
       return;
     }
@@ -499,7 +499,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       send(msg.to,{type:'port',from:id,port:msg.port});return;
     }
     if (fixed && !online(owner)) return;
-    if (msg.type==='input' && !free() && msg.revision===revision) return routeInput(id,msg.line,msg.point);
+    if (msg.type==='input' && !free() && msg.revision===revision) return routeInput(id,msg.line,msg.point,msg.display);
     if (msg.type==='frame' && online(msg.to) && msg.to!==id && typeof msg.line==='string' && msg.line.length<=512 && msg.line.startsWith('file ')) {
       send(msg.to,{type:'frame',from:id,line:msg.line}); return;
     }
@@ -563,6 +563,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       clipboardEnabled:local.fileClipboard,allowClipboardSend:()=>canSendCopy(link,'file'),
       allowClipboardReceive:()=>permits(id,'files') && filters('file').receive,
       nativeControl(line) { if (id===partner()) native(line); },
+      onCopyFailure() { incomingFile=id; },
       onClipboard(direction,item,directed) {
         if (direction==='peer') {
           incomingFile=id;
@@ -779,7 +780,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       land(msg.line,msg.placement);
     }
     if(msg.type==='native' && input.test(msg.line) && !permits(guestState.owner===self?guestState.focus:guestState.owner,'control'))return;
-    if (msg.type==='native' && (input.test(msg.line) || /^(?:return|leave|accepted|return-drag \d{1,5} [a-f0-9]{32})$/.test(msg.line))) native(msg.line);
+    if (msg.type==='native' && (input.test(msg.line) || /^(?:return|leave|accepted|return-drag \d{1,5} [a-f0-9]{32})$/.test(msg.line))) native(replyLine(msg));
     if (msg.type==='copy' && msg.kind==='text' && inScope(msg.source,msg.directed) &&
         (msg.target===undefined || msg.target===self) && permits(msg.source,'text') && filters('text').receive) {
       if (typeof msg.data!=='string' || msg.data.length>Math.ceil(maxBundleBytes/3)*4) return;
@@ -1029,7 +1030,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       if (event.type==='group:input') {
         if(!guestState)return true;
         if(free())localInput(event.line,event.point);
-        else if (guestState) post({type:'input',line:event.line,point:event.point,revision:guestState.revision});
+        else if (guestState) post({type:'input',...rejection(event.line),point:event.point,revision:guestState.revision});
         return true;
       }
       if (event.type==='group:capable' && hub) {
@@ -1082,7 +1083,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       onText({id,body},'local');
       return true;
     },
-    async copyFiles(paths) {
+    async copyFiles(paths, failure) {
       if (!paths) {
         await Promise.allSettled([...links.values()].map(l=>l.jobs.copyClipboard(null)));
         return {};
@@ -1090,9 +1091,12 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
       if (!filters('file').send) deny('receive-disabled');
       const stamp=copies.next(), directed=target;
       const list=targets().filter(l=>canSendCopy(l,'file'));
-      const result=await Promise.allSettled(list.map(l=>l.jobs.copyClipboardBatch(paths,false,{stamp,directed})));
+      const result=await Promise.allSettled(list.map(l=>l.jobs.copyClipboardBatch(paths,false,{stamp,directed},failure)));
       const index=result.findIndex(r=>r.status==='fulfilled');
-      if (index<0) deny('offline');
+      if (index<0) {
+        const reasons=result.map(entry=>entry.reason?.reason);
+        deny(reasons.includes('limit') ? 'limit' : reasons.includes('source') ? 'source' : 'offline');
+      }
       const value=result[index].value;
       const item=localFiles.get(list[index].id)?.get(value.id);
       if (item && selectCopy(self,item.id,stamp)) history.remember('file','local',item);
@@ -1100,7 +1104,7 @@ export function desktopGroup({role,permissions,platform,refreshShortcuts,applyIn
     },
     files() { return links.get(incomingFile)?.jobs.clipboardState() ?? {enabled:preferences.read().fileClipboard,file:null}; },
     jobs(route,id) {
-      const peer = ['/paste-file-clipboard','/paste-attachment-clipboard'].includes(route) ? incomingFile : routes.get(id) ?? partner();
+      const peer = ['/paste-file-clipboard','/paste-attachment-clipboard','/relay-press','/relay-clipboard'].includes(route) ? incomingFile : routes.get(id) ?? partner();
       return links.get(peer)?.jobs;
     },
     recoveryPartner() {

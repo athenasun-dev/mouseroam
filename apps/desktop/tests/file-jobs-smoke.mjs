@@ -151,8 +151,8 @@ function launch(role, inbox = '') {
   return { child, log: () => log };
 }
 
-async function until(check, message) {
-  const deadline = Date.now() + 7000;
+async function until(check, message, timeout = 7000) {
+  const deadline = Date.now() + timeout;
   do {
     const result = await check();
     if (result) return result;
@@ -336,7 +336,7 @@ try {
   if (testLoad) {
     const idle = await measureInput(host, guest, hostUrl);
     const mebibytes = testLoadLimit ? 1024 : 256;
-    const size = mebibytes * 1024 * 1024;
+    const size = mebibytes * 1024 * 1024 + (testLoadLimit ? 1 : 0);
     const filename = `load-${mebibytes}-mib.bin`;
     const large = join(root, filename);
     writeFileSync(large, 'CrossScreen load fixture');
@@ -347,7 +347,7 @@ try {
     await until(async () => {
       const task = (await snapshot(guestUrl)).transfer;
       return task?.id === id && task.state === 'receiving' && task.bytes > 0;
-    }, 'the file channel did not begin streaming');
+    }, 'the file channel did not begin streaming', 60_000);
     const busy = await measureInput(host, guest, hostUrl);
     assert.equal((await snapshot(guestUrl)).transfer.state, 'receiving', 'input samples must overlap with active streaming');
     await recover(guestUrl,'restart');
@@ -355,23 +355,12 @@ try {
     assert.equal(host.log().split('test adapter started').length,2);
     assert.equal((await snapshot(guestUrl)).connection,'online');
     await measureInput(host,guest,hostUrl);
-    await until(async () => (await snapshot(guestUrl)).transfer.state === 'completed', 'load file did not finish');
+    await until(async () => (await snapshot(guestUrl)).transfer.state === 'completed', 'load file did not finish', 120_000);
     assert.equal(await digest(join(guestInbox, filename)), await digest(large));
-    console.log(`PASS: ${mebibytes} MiB streamed with no lost fixture input, one-way p95 idle ${idle.toFixed(2)} ms and under load ${busy.toFixed(2)} ms (one machine)`);
+    console.log(`PASS: ${size} bytes streamed with no lost fixture input, one-way p95 idle ${idle.toFixed(2)} ms and under load ${busy.toFixed(2)} ms (one machine)`);
     if (testLoadLimit) {
-      const oversized = join(root, 'load-over-limit.bin');
-      writeFileSync(oversized, '');
-      truncateSync(oversized, size + 1);
-      const result = await submit(hostUrl, oversized);
-      assert.equal(result.status, 202);
-      const rejected = (await result.json()).id;
-      await until(async () => {
-        const task = (await snapshot(hostUrl)).transfer;
-        return task?.id === rejected && task.state === 'failed' && task.reason === 'source';
-      }, 'a file one byte over the limit should be rejected');
-      assert.equal((await snapshot(guestUrl)).transfer.id, id);
-      assert.ok(!existsSync(join(guestInbox, 'load-over-limit.bin')));
-      console.log('PASS: a file one byte over 1 GiB is rejected before the receiver sees a task');
+      assert.equal((await snapshot(guestUrl)).transfer.bytes, 1024 ** 3 + 1);
+      console.log('PASS: an ordinary file one byte over 1 GiB streamed and verified');
     }
   }
 

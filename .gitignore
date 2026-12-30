@@ -34,6 +34,7 @@ guest.json
 # Local planning documents, internal release history and separate site
 /AGENTS.md
 /CHANGELOG.md
+/项目交接/
 /PRD-*.md
 /技术方案调研-*.md
 /website-planning/

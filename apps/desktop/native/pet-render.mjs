@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { parentPort } from 'node:worker_threads';
+import { crc32, createDeflate, constants } from 'node:zlib';
 import vm from 'node:vm';
 import { createCanvas, Path2D } from '@napi-rs/canvas';
 
@@ -246,6 +247,78 @@ function drawRing(ctx, kind, p, time, only = false) {
 const actor = createCanvas(384, 341);
 const surface = createCanvas(260, 240);
 const surfaceCtx = surface.getContext('2d');
+// 8-bit RGBA with no row filtering. A fixed scanline buffer belongs to this worker.
+const rowBytes = surface.width * 4;
+const lines = Buffer.alloc((rowBytes + 1) * surface.height);
+function pngChunk(tag, body, chunk = Buffer.allocUnsafe(body.length + 12)) {
+  chunk.writeUInt32BE(body.length, 0);
+  chunk.write(tag, 4, 4, 'ascii');
+  chunk.set(body, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return chunk;
+}
+const header = Buffer.alloc(13);
+header.writeUInt32BE(surface.width);
+header.writeUInt32BE(surface.height, 4);
+header.set([8, 6], 8);
+const prefix = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), pngChunk('IHDR', header)]);
+const end = pngChunk('IEND', Buffer.alloc(0));
+// One frame at a time (createPetState waits for the reply). Finish each
+// independent PNG stream and reset the compressor instead of allocating
+// another compression context for every frame.
+const encoder = createDeflate({ level: 1, chunkSize: 32768 });
+const chunks = [];
+encoder.on('data', chunk => chunks.push(chunk));
+async function compress(input) {
+  await new Promise((resolve, reject) => {
+    encoder.once('error', reject);
+    encoder.write(input);
+    encoder.flush(constants.Z_FINISH, error => {
+      encoder.off('error', reject);
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  encoder.reset();
+  const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  chunks.length = 0;
+  return data;
+}
+
+// Only use the fast path on a canvas with the expected raw pixel format.
+surfaceCtx.fillStyle = '#ff000080';
+surfaceCtx.fillRect(0, 0, 1, 1);
+let fastPNG = surface.data().readUInt32BE(0) === 0x80000080;
+surfaceCtx.clearRect(0, 0, 1, 1);
+// Skia exposes premultiplied RGBA. Only edge pixels need conversion to
+// straight-alpha PNG. A shared table avoids a full ImageData allocation.
+const straight = new Uint8Array(256 * 256);
+for (let a = 1; a < 255; a++) {
+  for (let c = 0; c <= a; c++) straight[a * 256 + c] = Math.round(c * 255 / a);
+}
+async function encodeFrame() {
+  const pixels = surface.data();
+  for (let i = 0; i < surface.height; i++) {
+    const start = 1 + i * (rowBytes + 1);
+    pixels.copy(lines, start, i * rowBytes, (i + 1) * rowBytes);
+    for (let j = start; j < start + rowBytes; j += 4) {
+      const a = lines[j + 3];
+      if (a === 0 || a === 255) continue;
+      const row = a * 256;
+      lines[j] = straight[row + lines[j]];
+      lines[j+1] = straight[row + lines[j+1]];
+      lines[j+2] = straight[row + lines[j+2]];
+    }
+  }
+  const data = await compress(lines);
+  const png = Buffer.allocUnsafeSlow(prefix.length + data.length + 12 + end.length);
+  const offset = prefix.length;
+  png.set(prefix);
+  pngChunk('IDAT', data, png.subarray(offset, offset + 12 + data.length));
+  png.set(end, png.length - end.length);
+  return png;
+}
+
 const model = { ctx:actor.getContext('2d'), state:kuro.createDefaultState(), velocity:{},
   lastKey:-1000, lastClick:-1000, lookX:0, lookY:0 };
 const held = new Map();
@@ -310,7 +383,7 @@ function handoffPose(edge, kind, elapsed) {
     look:x*.78*(isArrival?1-travel:travel), alpha };
 }
 
-parentPort.on('message', ({ view, events, now, motion, gaze, lifted, skin }) => {
+parentPort.on('message', async ({ view, events, now, motion, gaze, lifted, skin }) => {
   try {
     const ringOnly = view.ringOnly === true;
     reduce.matches = !motion;
@@ -348,7 +421,19 @@ parentPort.on('message', ({ view, events, now, motion, gaze, lifted, skin }) => 
       }
     }
     surfaceCtx.restore();
-    parentPort.postMessage({ png:surface.toBuffer('image/png') });
+    // A dedicated backing store lets the parent receive ownership without a second copy.
+    if (fastPNG) {
+      try {
+        const png = await encodeFrame();
+        parentPort.postMessage({ png }, [png.buffer]);
+        return;
+      } catch {
+        fastPNG = false;
+        encoder.destroy();
+        chunks.length = 0;
+      }
+    }
+    parentPort.postMessage({ png: surface.toBuffer('image/png') });
   } catch {
     parentPort.postMessage({ error:true });
   }

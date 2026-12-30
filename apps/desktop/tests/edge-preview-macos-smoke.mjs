@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 
 const exe=join(mkdtempSync(join(tmpdir(),'mr-preview-')),'check');
 execFileSync('xcrun',['swiftc','../../prototypes/dual-device-native/macos/EdgeGeometry.swift',
-  ...['NativeTranslations','NativeLocalization','Status','FileDrop','EdgeDrag'].map(name=>'native/macos/'+name+'.swift'),
+  ...['NativeTranslations','NativeLocalization','Status','FileDrop','EdgeDrag','AttachmentPaste'].map(name=>'native/macos/'+name+'.swift'),
   'tests/edge-preview-macos.swift','-o',exe],{cwd:new URL('../',import.meta.url),stdio:'inherit'});
 const seen=[];
 const server=createServer(async(req,res)=>{

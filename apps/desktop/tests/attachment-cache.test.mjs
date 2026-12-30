@@ -122,6 +122,16 @@ test('cache never removes replaced files, foreign entries or a link target',asyn
   assert.ok((await lstat(path)).isSymbolicLink());
 });
 
+test('a deferred folder cannot bypass the attachment limit or be reported as a full disk',async()=>{
+  const {open}=await fixture();
+  const cache=open(), folder={name:'folder',folder:true,size:0};
+  for (const [files,size] of [[[folder],2**30+1],[[folder,desc],2**30],[[folder,{...desc,size:2**30}],6]]) {
+    await assert.rejects(cache.prepare(files,async target=>{
+      target.reserve({...folder,size},size+(files[1]?.size??0));
+    },valid,{}, {relay:true}),{reason:'limit'});
+  }
+});
+
 test('reject folders, over-budget requests, too many files, duplicate jobs and mismatched sizes',async()=>{
   const {base,open}=await fixture();
   const cache=open();

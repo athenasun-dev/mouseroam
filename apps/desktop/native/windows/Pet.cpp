@@ -30,6 +30,8 @@
 #include "IncomingDrag.hpp"
 #include "ClipboardImage.hpp"
 #include "ExplorerPaste.hpp"
+#include "FileRelay.hpp"
+#include <map>
 #include "../../../../prototypes/dual-device-native/windows/EdgeGeometry.hpp"
 
 namespace {
@@ -45,6 +47,7 @@ constexpr UINT explorerPasteMessage = WM_APP + 6;
 constexpr UINT settingsResultMessage = WM_APP + 7;
 constexpr UINT clipboardHistoryMessage = WM_APP + 8;
 constexpr UINT petFrameMessage = WM_APP + 9;
+constexpr UINT copyFailureMessage = WM_APP + 10;
 constexpr UINT_PTR historyTimer = 5;
 constexpr UINT_PTR activityTimer = 1;
 constexpr UINT_PTR arrivalTimer = 2;
@@ -52,7 +55,7 @@ constexpr UINT_PTR dragEdgeTimer = 3;
 constexpr UINT_PTR petInteractionTimer = 4;
 constexpr ULONGLONG arrivalDuration = 160;
 enum MenuItem { OpenStatus = 100, OpenDiagnostics, OpenSettings, OpenTransfers, OpenClipboardHistory, SelectReceiveDirectory, PauseInput, RecoverInput, ReturnInput, OpenFeeding, OpenIncoming, ToggleTextClipboard, ToggleImageClipboard, ToggleClipboard, PasteClipboard,
-    TogglePet, PlaceLeft, PlaceRight, PrepareAttachment, Quit };
+    TogglePet, PlaceLeft, PlaceRight, PrepareAttachment, OpenRelay, Quit };
 enum class NativeBody { JSON, Text, PNG };
 
 using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
@@ -65,7 +68,29 @@ bool authorize(HINTERNET request) {
     auto header=std::wstring(L"X-CrossScreen-Session: ")+value+L"\r\n";
     return WinHttpAddRequestHeaders(request,header.c_str(),-1L,WINHTTP_ADDREQ_FLAG_ADD);
 }
-Status readStatus(HINTERNET endpoint, int version = 7) {
+struct IdleClipboard {
+    std::wstring space;
+    std::string file, text, image;
+};
+
+bool readGeneration(HINTERNET request, std::wstring& generation) {
+    std::array<wchar_t, 37> header{};
+    DWORD size = sizeof(header);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, L"X-MR-Generation",
+        header.data(), &size, WINHTTP_NO_HEADER_INDEX)) return true; // Standalone adapter.
+    const std::wstring_view value(header.data());
+    if (value.size() != 36 || value.find_first_not_of(L"0123456789abcdef-") != value.npos) return false;
+    generation.assign(value);
+    return true;
+}
+
+struct PasteHeader {
+    std::wstring space;
+    bool active=false;
+};
+
+Status readStatus(HINTERNET endpoint, int version = 7, bool* noDrag = nullptr, IdleClipboard* idle = nullptr,
+                  PasteHeader* paste = nullptr) {
     const auto route = version == 7 ? L"/native-state-v7" : version == 6 ? L"/native-state-v6"
         : version == 5 ? L"/native-state-v5" : version == 4 ? L"/native-state-v4"
         : version == 3 ? L"/native-state-v3" : L"/native-state";
@@ -74,7 +99,8 @@ Status readStatus(HINTERNET endpoint, int version = 7) {
     if (!request) return {};
     DWORD flags = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &flags, sizeof(flags))) return {};
-    if (!authorize(request.get()) || !WinHttpSendRequest( request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0)
+    const auto headers = idle ? L"X-CrossScreen-Native: 1\r\nX-MR-Check-Clipboard: 1\r\n" : L"X-CrossScreen-Native: 1\r\n";
+    if (!authorize(request.get()) || !WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1), nullptr, 0, 0, 0)
         || !WinHttpReceiveResponse(request.get(), nullptr)) return {};
 
     DWORD code = 0, length = sizeof(code);
@@ -88,7 +114,34 @@ Status readStatus(HINTERNET endpoint, int version = 7) {
     while (used < body.size()) {
         DWORD chunk = 0;
         if (!WinHttpReadData(request.get(), body.data() + used, static_cast<DWORD>(body.size()) - used, &chunk)) return {};
-        if (!chunk) return parseStatus(std::string(body.data(), used)).value_or(Status{});
+        if (!chunk) {
+            const auto status = parseStatus(std::string(body.data(), used));
+            if (status && noDrag && version == 7) {
+                wchar_t value[4]{};
+                DWORD size = sizeof(value);
+                *noDrag = WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CUSTOM, L"X-MR-No-Drag",
+                    value, &size, WINHTTP_NO_HEADER_INDEX) && std::wstring_view(value) == L"1";
+            }
+            if (status && paste && version == 7 && readGeneration(request.get(),paste->space)) {
+                wchar_t flag[4]{};
+                DWORD size=sizeof(flag);
+                paste->active=WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_CUSTOM,L"X-MR-Paste",
+                    flag,&size,WINHTTP_NO_HEADER_INDEX) && std::wstring_view(flag)==L"1";
+            }
+            if (status && idle && version == 7) {
+                wchar_t flags[4]{};
+                DWORD size = sizeof(flags);
+                if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CUSTOM, L"X-MR-Idle-Clipboard",
+                    flags, &size, WINHTTP_NO_HEADER_INDEX) && size == 3*sizeof(wchar_t) &&
+                    std::wstring_view(flags,3).find_first_not_of(L"01") == std::wstring_view::npos &&
+                    readGeneration(request.get(), idle->space) && !idle->space.empty()) {
+                    idle->file = flags[0] == L'1' ? "1\n" : "0\n";
+                    idle->text = flags[1] == L'1' ? "1\n" : "0\n";
+                    idle->image = flags[2] == L'1' ? "1\n" : "0\n";
+                }
+            }
+            return status.value_or(Status{});
+        }
         used += chunk;
     }
     return {};
@@ -116,24 +169,18 @@ std::string encodeFilePath(const std::wstring& path, std::string_view field = "p
     return value.empty() ? std::string{} : "{\"" + std::string(field) + "\":" + value + "}";
 }
 
-std::string encodeDroppedPaths(HDROP drop) {
-    const auto count = drop ? DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) : 0;
-    if (!count || count > 16) return {};
-    std::string body = "{\"paths\":[";
-    for (UINT index = 0; index < count; ++index) {
-        const auto value = pathValue(droppedFilePath(drop, index));
-        if (value.empty()) return {};
-        if (index) body.push_back(',');
-        body += value;
-    }
-    body += "]}";
-    if (body.size() > 32768) return {};
-    return body;
+std::string encodeDroppedPaths(HDROP drop,bool copy=false) {
+    const auto count=drop?DragQueryFileW(drop,0xFFFFFFFF,nullptr,0):0;
+    return attachment::pathList(count,copy,[&](UINT index){return pathValue(droppedFilePath(drop,index));});
 }
 
 DWORD postNative(HINTERNET endpoint, const wchar_t* route, std::string body, std::string* response = nullptr,
-                 int receiveTimeout = 1000, NativeBody format = NativeBody::JSON, const std::wstring& generation = {}) {
-    const auto limit = format == NativeBody::PNG ? clipboard_image::byteLimit : 65536;
+                 int receiveTimeout = 1000, NativeBody format = NativeBody::JSON, const std::wstring& generation = {},
+                 const std::atomic<bool>* cancelled = nullptr) {
+    const std::wstring_view path(route);
+    const bool paths=path==L"/copy-file-clipboard" || path==L"/send-file" ||
+        path==L"/preview-drag" || path==L"/preview-edge-drag";
+    const auto limit = format == NativeBody::PNG ? clipboard_image::byteLimit : paths ? attachment::pathListLimit : 65536;
     if (body.empty() || body.size() > limit) return 400;
     HttpHandle request(WinHttpOpenRequest(endpoint, L"POST", route, nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0), WinHttpCloseHandle);
@@ -147,12 +194,14 @@ DWORD postNative(HINTERNET endpoint, const wchar_t* route, std::string body, std
         : L"Content-Type: application/json\r\nX-CrossScreen-Native: 1\r\n";
     if (!generation.empty() && !WinHttpAddRequestHeaders(request.get(), (L"X-MR-Generation: " + generation + L"\r\n").c_str(),
         static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD)) return 0;
-    if (!authorize(request.get()) || !WinHttpSendRequest( request.get(), headers, static_cast<DWORD>(-1), body.data(), size, size, 0)
-        || !WinHttpReceiveResponse(request.get(), nullptr)) return 0;
+    if (!authorize(request.get()) || (cancelled && cancelled->load()) ||
+        !WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1), body.data(), size, size, 0)
+        || (cancelled && cancelled->load()) || !WinHttpReceiveResponse(request.get(), nullptr)) return 0;
     DWORD code = 0, length = sizeof(code);
     if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_HEADER_NAME_BY_INDEX, &code, &length, WINHTTP_NO_HEADER_INDEX)) return 0;
-    if (code == 200 && response && std::wstring_view(route) == L"/paste-attachment-clipboard") {
+    if (code == 200 && response && (std::wstring_view(route) == L"/paste-attachment-clipboard" ||
+        std::wstring_view(route) == L"/relay-clipboard" || std::wstring_view(route) == L"/relay-drag")) {
         wchar_t mime[64]{};
         DWORD len = sizeof(mime);
         if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
@@ -196,17 +245,30 @@ struct PendingDrop {
     unsigned long long edgeRevision = 0;
     HANDLE edgeChanged = nullptr;
     std::optional<IncomingFile> incoming;
+    std::wstring incomingSpace;
     bool clipboardEnabled = false;
     bool textClipboardEnabled = false;
     bool imageClipboardEnabled = false;
     bool changingTextClipboard = false;
     unsigned long long textClipboardRevision = 0;
     std::optional<IncomingFile> clipboardFile;
+    attachment::FailedCopy failedCopy;
+    std::wstring copyFailureSpace;
     std::optional<DWORD> nativePasteSequence;
+    ULONGLONG clipboardSample = 0;
     std::optional<DWORD> clipboardStart;
     std::string historySelection;
     std::wstring clipboardGeneration, historyGeneration;
-    std::optional<std::pair<std::string,std::wstring>> pasteCheck;
+    std::optional<std::pair<std::string,std::wstring>> pasteCheck, dragCheck;
+    PasteSnapshot paste;
+    std::atomic<ULONGLONG> pasteRevision{0};
+    ULONGLONG pasteSample=0;
+    std::atomic<bool> hasRelay{false};
+    std::vector<file_relay::State> states;
+    ULONGLONG sampled = 0;
+    std::wstring relaySpace;
+    DWORD relaySequence = 0;
+    bool clipboardBlocked = false;
 };
 
 std::string parseDragTicket(const std::string& body) {
@@ -216,7 +278,8 @@ std::string parseDragTicket(const std::string& body) {
 }
 
 std::string readNativeText(HINTERNET endpoint, const wchar_t* route, DWORD capacity = 256, DWORD* petScale = nullptr,
-                           bool* petVisible = nullptr, std::wstring* generation = nullptr, bool* ringOnly = nullptr) {
+                           bool* petVisible = nullptr, std::wstring* generation = nullptr, bool* ringOnly = nullptr,
+                           unsigned* fileCount = nullptr, bool* success = nullptr) {
     HttpHandle request(WinHttpOpenRequest(endpoint, L"GET", route, nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0), WinHttpCloseHandle);
     if (!request) return {};
@@ -258,16 +321,20 @@ std::string readNativeText(HINTERNET endpoint, const wchar_t* route, DWORD capac
         }
     }
     if (code != 200) return {};
-    if (generation) {
-        std::array<wchar_t, 37> header{};
-        DWORD size = sizeof(header);
-        if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CUSTOM, L"X-MR-Generation",
-            header.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
-            const std::wstring_view value(header.data());
-            if (value.size() != 36 || value.find_first_not_of(L"0123456789abcdef-") != value.npos) return {};
-            generation->assign(value);
+    if (fileCount) {
+        wchar_t count[4]{};
+        DWORD bytes=sizeof(count);
+        if (WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_CUSTOM,L"X-MR-Count",count,&bytes,WINHTTP_NO_HEADER_INDEX)) {
+            unsigned n=0;
+            for (const auto digit:std::wstring_view(count)) {
+                if (digit<L'0' || digit>L'9') return {};
+                n=n*10+digit-L'0';
+            }
+            if (n>attachment::maxTransferItems) return {};
+            *fileCount=n?n:1;
         }
     }
+    if (generation && !readGeneration(request.get(), *generation)) return {};
     std::string body;
     std::array<char, 4096> chunk{};
     while (body.size() < capacity) {
@@ -278,17 +345,17 @@ std::string readNativeText(HINTERNET endpoint, const wchar_t* route, DWORD capac
         body.append(chunk.data(), count);
     }
     if (body.size() == capacity) return {};
+    if (success) *success=true;
     return body;
 }
 
-std::optional<IncomingFile> parseIncoming(std::string_view value, ULONGLONG sizeLimit = 1ULL << 30) {
+std::optional<IncomingFile> parseIncoming(std::string_view value) {
     if (value.size() < 36 || value[32] != '\n') return {};
     const auto id = value.substr(0, 32);
     const auto separator = value.find('\n', 33);
     if (id.find_first_not_of("0123456789abcdef") != id.npos || separator == value.npos) return {};
-    ULONGLONG size = 0;
-    const auto [end, error] = std::from_chars(value.data() + 33, value.data() + separator, size);
-    if (error != std::errc{} || end != value.data() + separator || size > sizeLimit) return {};
+    const auto size=attachment::transferSize(value.substr(33,separator-33));
+    if (!size) return {};
     if (value.size() <= separator + 3 || value[separator + 2] != '\n'
         || value[separator + 1] < '0' || value[separator + 1] > '3') return {};
     const auto flags = value[separator + 1] - '0';
@@ -298,20 +365,20 @@ std::optional<IncomingFile> parseIncoming(std::string_view value, ULONGLONG size
     if (!chars || chars >= MAX_PATH) return {};
     std::wstring wide(chars, L'\0');
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), wide.data(), chars)) return {};
-    return IncomingFile{std::string(id), std::move(wide), size, handoff, {}, (flags & 2) != 0};
+    return IncomingFile{std::string(id), std::move(wide), *size, handoff, {}, (flags & 2) != 0};
 }
 
 std::optional<IncomingFile> parseNativeDrag(std::string_view value) {
     auto end = value.find('\n');
     for (int index = 0; index < 3 && end != value.npos; ++index) end = value.find('\n', end + 1);
     if (end == value.npos) return parseIncoming(value);
-    auto result = parseIncoming(value.substr(0, end), 4ULL << 30);
+    auto result = parseIncoming(value.substr(0, end));
     if (!result) return {};
     ULONGLONG total = 0;
     value.remove_prefix(end + 1);
     while (!value.empty()) {
         const auto sizeEnd = value.find('\n');
-        if (sizeEnd == value.npos || result->entries.size() == 16) return {};
+        if (sizeEnd == value.npos || result->entries.size() == attachment::maxTransferItems) return {};
         const auto nameEnd = value.find('\n', sizeEnd + 1);
         const auto name = value.substr(sizeEnd + 1, nameEnd == value.npos ? value.npos : nameEnd - sizeEnd - 1);
         const bool directory = value.front() == 'd';
@@ -319,13 +386,15 @@ std::optional<IncomingFile> parseNativeDrag(std::string_view value) {
         if (sizeEnd <= begin) return {};
         const auto entry = parseIncoming(result->id + "\n" + std::string(value.substr(begin, sizeEnd - begin))
             + (directory ? "\n2\n" : "\n0\n") + std::string(name));
-        if (!entry) return {};
+        if (!entry || entry->size>result->size-total) return {};
         result->entries.push_back({entry->name, entry->size, entry->folder});
         total += entry->size;
         if (nameEnd == value.npos) break;
         value.remove_prefix(nameEnd + 1);
     }
     if (result->entries.size() < 2 || total != result->size) return {};
+    result->count=static_cast<unsigned>(result->entries.size());
+    result->folder=std::any_of(result->entries.begin(),result->entries.end(),[](const auto& item){return item.folder;});
     return result;
 }
 
@@ -348,7 +417,7 @@ DWORD dropCommand(INTERNET_PORT port, const wchar_t* route, const std::string& i
         if (encoded.empty()) return 0;
         body += "," + encoded.substr(1);
     } else body += "}";
-    return localCommand(port, route, std::move(body), path.empty() ? 1000 : 310000, NativeBody::JSON, generation);
+    return localCommand(port, route, std::move(body), path.empty() ? 1000 : 24*60*60*1000, NativeBody::JSON, generation);
 }
 
 bool clipboardCurrent(HINTERNET endpoint, const std::wstring& generation) {
@@ -532,18 +601,23 @@ std::optional<DWORD> writeClipboardImage(HWND owner, DWORD expected, std::string
 }
 
 void checkClipboard(HWND owner, HINTERNET endpoint, bool online, std::optional<DWORD>& lastSequence,
-                    std::string& lastRemote, std::string& lastImage, PendingDrop& pending) {
-    const auto revision = [&] {
-        const std::scoped_lock lock(pending.mutex);
-        return pending.textClipboardRevision;
-    }();
-    std::wstring generation, textGeneration, imageGeneration;
-    const auto clipboard = readNativeText(endpoint, L"/native-file-clipboard-text", 1024, nullptr, nullptr, &generation);
+                    std::string& lastRemote, std::string& lastImage, PendingDrop& pending,
+                    const IdleClipboard& idle, unsigned long long revision) {
+    const auto sampled=GetTickCount64();
+    const auto before=GetClipboardSequenceNumber();
+    const bool empty = !idle.space.empty();
+    std::wstring generation = idle.space, textGeneration = idle.space, imageGeneration = idle.space;
+    unsigned count=1;
+    const auto clipboard = empty ? idle.file : readNativeText(endpoint, L"/native-file-clipboard-text", 1024, nullptr, nullptr, &generation,nullptr,&count);
     const bool enabled = clipboard.starts_with("1\n");
     const bool readFileSetting = enabled || clipboard.starts_with("0\n");
-    const auto remoteText = readNativeText(endpoint, L"/native-text-clipboard", maxBundleBytes + 64, nullptr, nullptr, &textGeneration);
-    const auto imageState = readNativeText(endpoint, L"/native-image-clipboard", 256, nullptr, nullptr, &imageGeneration);
-    if (generation != textGeneration || generation != imageGeneration) return;
+    const auto remoteText = empty ? idle.text : readNativeText(endpoint, L"/native-text-clipboard", maxBundleBytes + 64, nullptr, nullptr, &textGeneration);
+    const auto imageState = empty ? idle.image : readNativeText(endpoint, L"/native-image-clipboard", 256, nullptr, nullptr, &imageGeneration);
+    if (generation != textGeneration || generation != imageGeneration) {
+        const std::scoped_lock lock(pending.mutex);
+        pending.clipboardSample=0;
+        return;
+    }
     const DWORD sequence = GetClipboardSequenceNumber();
     bool textEnabled = false;
     bool imageEnabled = false;
@@ -551,6 +625,13 @@ void checkClipboard(HWND owner, HINTERNET endpoint, bool online, std::optional<D
         const std::scoped_lock lock(pending.mutex);
         const auto previousSequence=pending.nativePasteSequence;
         const bool spaceChanged=pending.clipboardGeneration != generation;
+        pending.clipboardBlocked=remoteText.size()>2 || imageState.size()>2;
+        pending.clipboardSample=online && enabled && before==sequence && remoteText.size()==2 &&
+            imageState.size()==2 ? sampled : 0;
+        // Publishing verified CF_HDROP is not a local copy. It must never
+        // clear a newer remote file offer when the poller sees the change.
+        if (sequence && sequence==pending.relaySequence && GetClipboardOwner()==owner)
+            lastSequence=sequence;
         bool selectionChanged=false;
         if (spaceChanged) {
             // The poller can miss a brief disconnect between two online workspaces.
@@ -572,11 +653,17 @@ void checkClipboard(HWND owner, HINTERNET endpoint, bool online, std::optional<D
             imageEnabled = imageState.starts_with("1\n");
             pending.imageClipboardEnabled = imageEnabled;
         }
+        const auto warning=pending.failedCopy.ticket;
+        pending.failedCopy.observe(clipboard,generation,sequence,GetTickCount64(),
+            online && enabled && previouslyFileEnabled && !spaceChanged && !pending.clipboardBlocked &&
+            before==sequence && lastSequence==sequence);
+        if (warning!=pending.failedCopy.ticket) selectionChanged=true;
         if (sequence && ((!previouslyFileEnabled && pending.clipboardEnabled)
             || (!previouslyTextEnabled && pending.textClipboardEnabled)
             || (!previouslyImageEnabled && pending.imageClipboardEnabled))) lastSequence = sequence;
         if (!online || readFileSetting) {
-            auto candidate = enabled && online ? parseIncoming(std::string_view(clipboard).substr(2), 4ULL << 30) : std::nullopt;
+            auto candidate = enabled && online ? parseIncoming(std::string_view(clipboard).substr(2)) : std::nullopt;
+            if (candidate) candidate->count=count;
             if (candidate != pending.clipboardFile) {
                 selectionChanged=true;
                 pending.nativePasteSequence.reset();
@@ -610,16 +697,18 @@ void checkClipboard(HWND owner, HINTERNET endpoint, bool online, std::optional<D
             (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")) ||
              IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Rich Text Format")));
         const bool picture = !files && !excluded && !formatted && clipboard_image::hasImage();
-        auto pathList = enabled && files && !excluded ? encodeDroppedPaths(static_cast<HDROP>(GetClipboardData(CF_HDROP))) : std::string{};
-        if (!pathList.empty()) {
+        std::string pathList;
+        if (enabled && files && !excluded) {
+            bool copy=true;
             const auto preferred = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
             const auto memory = preferred ? static_cast<HGLOBAL>(GetClipboardData(preferred)) : nullptr;
             if (memory && GlobalSize(memory) >= sizeof(DWORD)) {
                 if (const auto effect = static_cast<const DWORD*>(GlobalLock(memory))) {
-                    if ((*effect & DROPEFFECT_COPY) == 0) pathList.clear();
+                    copy=(*effect & DROPEFFECT_COPY)!=0;
                     GlobalUnlock(memory);
                 }
             }
+            if (copy) pathList=encodeDroppedPaths(static_cast<HDROP>(GetClipboardData(CF_HDROP)),true);
         }
         auto text = textEnabled && !files && !excluded && !picture ? readLocalClipboardText() : std::string{};
         if (formatted) addFormattedText(text);
@@ -638,8 +727,14 @@ void checkClipboard(HWND owner, HINTERNET endpoint, bool online, std::optional<D
             }
         }
         if (enabled && GetClipboardSequenceNumber() == sequence) {
-            postNative(endpoint, L"/copy-file-clipboard", pathList.empty() ? "{\"paths\":null}" : std::move(pathList),
+            const bool copying=!pathList.empty();
+            const auto code=postNative(endpoint, L"/copy-file-clipboard", copying ? std::move(pathList) : "{\"paths\":null}",
                        nullptr, 1000, NativeBody::JSON, generation);
+            if (copying && (code==413 || code==422) && sequence==GetClipboardSequenceNumber()) {
+                const std::scoped_lock lock(pending.mutex);
+                pending.copyFailureSpace=generation;
+                PostMessageW(owner,copyFailureMessage,code,sequence);
+            }
         }
     } else if (hasRemoteImage && imageId != lastImage) {
         if (imageId.find_first_not_of("0123456789abcdef") != imageId.npos) return;
@@ -684,7 +779,7 @@ std::wstring historyPaths(std::string_view paths) {
 
 bool writeHistoryFiles(HWND owner, std::string_view value, DWORD expected, DWORD* published = nullptr) {
     const auto paths = historyPaths(value);
-    if (paths.empty()) return false;
+    if (paths.empty() || std::count(paths.begin(),paths.end(),L'\0')>=attachment::maxTransferItems) return false;
     HGLOBAL memory = GlobalAlloc(GHND, sizeof(DROPFILES) + (paths.size() + 2) * sizeof(wchar_t));
     HGLOBAL marker = GlobalAlloc(GHND, sizeof(DWORD));
     if (!memory || !marker) { if (memory) GlobalFree(memory); if (marker) GlobalFree(marker); return false; }
@@ -711,27 +806,38 @@ bool writeHistoryFiles(HWND owner, std::string_view value, DWORD expected, DWORD
 struct AttachmentResult {
     std::string files;
     ULONGLONG checked = 0;
-    bool changed = false;
+    bool publish = false, overLimit=false;
+    std::vector<std::wstring> paths;
+    std::shared_ptr<const file_relay::Receipt> receipt;
 };
 
-AttachmentResult prepareAttachment(INTERNET_PORT port, const attachment::Selection& selection) {
+AttachmentResult prepareAttachment(INTERNET_PORT port, const file_relay::Batch& task, const std::atomic<bool>& cancelled) {
+    const auto& selection=task.selection;
     HttpHandle client(WinHttpOpen(L"MouseRoam Attachment", WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
     if (!client || !WinHttpSetTimeouts(client.get(), 500, 500, 500, 1000)) return {};
     HttpHandle endpoint(WinHttpConnect(client.get(), L"127.0.0.1", port, 0), WinHttpCloseHandle);
-    if (!endpoint || GetClipboardSequenceNumber() != selection.sequence) return {};
-    std::string files;
-    if (postNative(endpoint.get(), L"/paste-attachment-clipboard", "{\"id\":\"" + selection.id + "\"}",
-            &files, 310000, NativeBody::JSON, selection.space) != 200) return {};
-    if (!attachment::validatePaths(historyPaths(files), [](std::wstring_view path) {
-        const auto flags = GetFileAttributesW(std::wstring(path).c_str());
-        return flags != INVALID_FILE_ATTRIBUTES && !(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
-    })) return {};
+    if (!endpoint) return {};
+    AttachmentResult result;
+    // Every press reserves its own source immediately. A newer copy affects
+    // only publication, never the validity of an earlier in-flight request.
+    const auto code=postNative(endpoint.get(), task.drag ? L"/relay-drag" : L"/relay-clipboard",
+            "{\"id\":\"" + selection.id + "\"}", &result.files, 1800000, NativeBody::JSON, selection.space,&cancelled);
+    if (cancelled.load()) return {};
+    if (code==413) { result.overLimit=true; return result; }
+    if (code!=200) return {};
+    result.paths=file_relay::checkedPaths(historyPaths(result.files),task.count,task.folder,file_relay::inspect);
+    if (result.paths.empty()) return {};
+    result.receipt=file_relay::seal(result.paths);
+    if (!result.receipt) return {};
     std::wstring space;
-    const auto state = readNativeText(endpoint.get(), L"/native-file-clipboard-text", 1024, nullptr, nullptr, &space);
-    if (!state.starts_with("1\n" + selection.id + "\n") || space != selection.space ||
-        GetClipboardSequenceNumber() != selection.sequence) return {{},0,true};
-    return {std::move(files),GetTickCount64()};
+    const auto state=readNativeText(endpoint.get(),L"/native-finder-paste",1024,nullptr,nullptr,&space);
+    if (space!=selection.space) return {};
+    result.publish=selection.sequence && GetClipboardSequenceNumber()==selection.sequence &&
+        state.find("\"blocked\":false")!=state.npos && (task.drag ? state.find("\"id\":null")!=state.npos :
+            state.find("\"enabled\":true")!=state.npos && state.find("\"id\":\""+selection.id+"\"")!=state.npos);
+    result.checked=GetTickCount64();
+    return result;
 }
 
 // Only explicit clipboard history selections of text, images or local files
@@ -765,6 +871,8 @@ void pollStatus(HWND owner, HANDLE stop, INTERNET_PORT port, PendingDrop& pendin
     std::string lastRemoteText;
     std::string lastRemoteImage;
     unsigned clipboardPoll = 0;
+    ULONGLONG nextPaste=0;
+    std::wstring pasteSpace;
     const HANDLE wake[] = {stop, pending.edgeChanged};
     DWORD waitResult = WAIT_TIMEOUT;
     do {
@@ -795,18 +903,47 @@ void pollStatus(HWND owner, HANDLE stop, INTERNET_PORT port, PendingDrop& pendin
         }
         if (!feedingBody.empty()) PostMessageW(owner, fileSubmittedMessage,
             postNative(endpoint.get(), L"/send-file", std::move(feedingBody)), 0);
-        const auto next = readStatus(endpoint.get());
+        bool noDrag = false;
+        const bool pollClipboard = !nativeDrag || clipboardPoll++ % 4 == 0;
+        IdleClipboard idle;
+        unsigned long long clipboardRevision = 0;
+        if (pollClipboard) {
+            const std::scoped_lock lock(pending.mutex);
+            clipboardRevision = pending.textClipboardRevision;
+        }
+        PasteHeader header;
+        const auto next = readStatus(endpoint.get(), 7, &noDrag, pollClipboard ? &idle : nullptr,&header);
+        const auto now=GetTickCount64();
+        const bool active=header.active;
+        if (header.space!=pasteSpace || (active ? now>=nextPaste : nextPaste!=0)) {
+            pasteSpace=header.space;
+            nextPaste=active ? now+240 : 0;
+            PasteSnapshot sample{pasteSpace,{}};
+            if (active) {
+                std::wstring space;
+                const auto text=readNativeText(endpoint.get(),L"/native-paste-progress",16384,nullptr,nullptr,&space);
+                if (space==pasteSpace) sample.tasks=parsePasteProgress(text);
+            }
+            const std::scoped_lock lock(pending.mutex);
+            pending.paste=std::move(sample);
+            pending.pasteSample=now;
+            ++pending.pasteRevision;
+        }
         pending.inputUntil.store(inputHintUntil(next,GetTickCount64()));
-        std::optional<std::pair<std::string,std::wstring>> check;
+        std::optional<std::pair<std::string,std::wstring>> check, dragCheck;
         std::optional<HintReceipt> receipt;
         {
             const std::scoped_lock lock(pending.mutex);
             check=std::exchange(pending.pasteCheck,std::nullopt);
+            dragCheck=std::exchange(pending.dragCheck,std::nullopt);
             receipt=pending.inputHint;
         }
         if (check && next.connection==Connection::Online)
             postNative(endpoint.get(),L"/native-paste-check",std::move(check->first),
                 nullptr,500,NativeBody::JSON,check->second);
+        if (dragCheck)
+            postNative(endpoint.get(),L"/native-drag-diagnostic",std::move(dragCheck->first),
+                nullptr,500,NativeBody::JSON,dragCheck->second);
         if (next != current) {
             current = next;
             // The x64 tray carries the notice timestamp in the same message as its reason.
@@ -823,16 +960,19 @@ void pollStatus(HWND owner, HANDLE stop, INTERNET_PORT port, PendingDrop& pendin
             postNative(endpoint.get(),L"/native-input-hint",receipt->json(),nullptr,250);
         }
         if (nativeDrag) {
-            auto incoming = parseNativeDrag(readNativeText(endpoint.get(), L"/native-drag-text", 8192));
+            std::wstring space;
+            auto incoming = noDrag ? std::nullopt :
+                parseNativeDrag(readNativeText(endpoint.get(), L"/native-drag-text", 65536,nullptr,nullptr,&space));
             const std::scoped_lock lock(pending.mutex);
-            if (incoming != pending.incoming) {
+            if (incoming != pending.incoming || space!=pending.incomingSpace) {
                 pending.incoming = std::move(incoming);
+                pending.incomingSpace=space;
                 if (!PostMessageW(owner, incomingMessage, 0, 0)) return;
             }
         }
-        if (!nativeDrag || clipboardPoll++ % 4 == 0) {
+        if (pollClipboard) {
             std::wstring generation;
-            auto selection = readNativeText(endpoint.get(), L"/native-clipboard-history-selection",
+            auto selection = !idle.space.empty() ? std::string{} : readNativeText(endpoint.get(), L"/native-clipboard-history-selection",
                                             clipboard_image::byteLimit + 1024, nullptr, nullptr, &generation);
             if (!selection.empty()) {
                 {
@@ -842,7 +982,21 @@ void pollStatus(HWND owner, HANDLE stop, INTERNET_PORT port, PendingDrop& pendin
                 }
                 if (!PostMessageW(owner, clipboardHistoryMessage, 0, 0)) return;
             }
-            checkClipboard(owner, endpoint.get(), next.connection == Connection::Online, lastClipboard, lastRemoteText, lastRemoteImage, pending);
+            checkClipboard(owner, endpoint.get(), next.connection == Connection::Online, lastClipboard,
+                lastRemoteText, lastRemoteImage, pending, idle, clipboardRevision);
+            if (pending.hasRelay.load() && next.connection==Connection::Online) {
+                bool valid=false;
+                std::wstring space;
+                const auto sample=GetTickCount64();
+                const auto body=readNativeText(endpoint.get(),L"/native-relay-state",8192,nullptr,nullptr,
+                    &space,nullptr,nullptr,&valid);
+                if (valid) if (auto states=file_relay::parseStates(body)) {
+                    const std::scoped_lock lock(pending.mutex);
+                    pending.states=std::move(*states);
+                    pending.sampled=sample;
+                    pending.relaySpace=space;
+                }
+            }
         }
         waitResult = WaitForMultipleObjects(nativeDrag ? 2 : 1, wake, FALSE,
             current.connection == Connection::Stopped ? 1000 : nativeDrag ? 60 : 300);
@@ -896,7 +1050,7 @@ void pollPetFrames(HWND owner, HANDLE stop, INTERNET_PORT port, PetFrames& frame
             }
         }
         if (changed && !PostMessageW(owner,petFrameMessage,0,0)) return;
-        frames.delay=visible?40:100;
+        frames.delay=visible ? 40 : visibleSetting ? 100 : 240;
     } while (WaitForSingleObject(stop,frames.delay.load()) == WAIT_TIMEOUT);
 }
 
@@ -1044,6 +1198,390 @@ LRESULT CALLBACK attachmentHintProcedure(HWND window, UINT message, WPARAM first
     return 0;
 }
 
+bool measureHint(HWND window, HintStyle& style, const std::wstring& message, LONG maxWidth) {
+    if (message.empty()) return false;
+    const auto dc = GetDC(window);
+    if (!dc) return false;
+    const auto oldFont = SelectObject(dc,style.font);
+    const LONG padding = 2*style.px(14)+2;
+    RECT size{0,0,std::min<LONG>(style.px(360),maxWidth-padding),0};
+    const auto measured = size.right > 0 && DrawTextW(dc,message.c_str(),-1,&size,DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc,oldFont);
+    ReleaseDC(window,dc);
+    if (!measured || size.right <= 0 || size.bottom <= 0 ||
+        !SetWindowTextW(window,message.c_str())) return false;
+    style.size = {size.right+padding,size.bottom+3*style.px(9)};
+    style.painted = false;
+    style.language = native_language::language().load();
+    return true;
+}
+
+
+// A drag hint is not a drop target or a button. Keep it off the hot spot and
+// out of hit testing so Explorer and OLE applications always negotiate first.
+class DragHint {
+    HINSTANCE instance;
+    HWND window=nullptr;
+    HMONITOR monitor=nullptr;
+    HintStyle style;
+    void reset() {
+        if (window) DestroyWindow(std::exchange(window,nullptr));
+        if (style.font) DeleteObject(style.font);
+        style={};
+    }
+public:
+    explicit DragHint(HINSTANCE instance):instance(instance){}
+    ~DragHint() { reset(); }
+    void hide() { if (window && IsWindowVisible(window)) ShowWindow(window,SW_HIDE); }
+    bool show(POINT pt,bool overLimit) {
+        const auto display=MonitorFromPoint(pt,MONITOR_DEFAULTTONULL);
+        MONITORINFO info{};
+        info.cbSize=sizeof(info);
+        if (!display || !GetMonitorInfoW(display,&info)) return false;
+        const auto area=info.rcWork;
+        if (!PtInRect(&area,pt)) return false;
+        if (!window || monitor!=display) {
+            reset();
+            monitor=display;
+            window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,
+                attachmentHintClass,L"",WS_POPUP,pt.x,pt.y,1,1,nullptr,nullptr,instance,nullptr);
+            if (!window) return false;
+            SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&style));
+            style.dpi=GetDpiForWindow(window);
+            style.font=CreateFontW(-style.px(14),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+            if (!style.font || !SetLayeredWindowAttributes(window,0,250,LWA_ALPHA) ||
+                !measureHint(window,style,overLimit?mrText(L"附件最多 16 项，共 1 GiB"):mrText(L"松开准备文件"),area.right-area.left)) {
+                reset();
+                return false;
+            }
+        }
+        const auto pos=hintGeometry(area,pt,nullptr,style.size,style.dpi);
+        const RECT frame{pos.x,pos.y,pos.x+style.size.cx,pos.y+style.size.cy};
+        if (PtInRect(&frame,pt)) return false;
+        const bool reshape=!IsWindowVisible(window) || pos.above!=style.above || pos.tip!=style.tip;
+        if (reshape && !shapeHint(window,style,pos)) return false;
+        if (!SetWindowPos(window,HWND_TOPMOST,pos.x,pos.y,style.size.cx,style.size.cy,SWP_NOACTIVATE|SWP_SHOWWINDOW))
+            return false;
+        if (reshape || !style.painted) {
+            style.painted=false;
+            RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_NOCHILDREN);
+        }
+        return style.painted && IsWindowVisible(window);
+    }
+};
+
+static bool ordinaryInputDesktop() {
+    const auto active = OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
+    if (!active) return false;
+    wchar_t currentName[256]{}, activeName[256]{};
+    DWORD needed = 0;
+    const bool safe = GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,
+            currentName,sizeof(currentName),&needed) &&
+        GetUserObjectInformationW(active,UOI_NAME,activeName,sizeof(activeName),&needed) &&
+        lstrcmpiW(currentName,L"Default") == 0 && lstrcmpiW(currentName,activeName) == 0;
+    CloseDesktop(active);
+    return safe;
+}
+
+// The display is click-through across processes. Only the separate
+// close buttons accept mouse input. Neither window activates the application.
+class PastePanel {
+    HWND frame=nullptr;
+    HINSTANCE instance=nullptr;
+    INTERNET_PORT port=0;
+    PendingDrop* pending=nullptr;
+    struct Button {
+        HWND handle=nullptr;
+        std::string id;
+        bool waitForExit=false;
+    };
+    std::array<Button,8> buttons{};
+    PasteSnapshot snapshot;
+    std::string pressed;
+    std::map<std::string,std::future<DWORD>> requests;
+    std::map<std::string,ULONGLONG> confirmed;
+    ULONGLONG revision=0,sampled=0,hoverUntil=0;
+    int dpi=96,width=0,height=0,row=0;
+    bool expanded=false,notice=false;
+    int px(int d) const { return MulDiv(d,dpi,96); }
+    static std::wstring bytes(std::uint64_t value) {
+        wchar_t result[64]{};
+        if (value<=INT64_MAX && StrFormatByteSizeW(static_cast<LONGLONG>(value),result,64)) return result;
+        return std::to_wstring(value)+L" B";
+    }
+    static std::wstring details(const PasteProgress& task) {
+        std::wstring text;
+        if (task.total) text=bytes(task.done)+L" / "+bytes(task.total);
+        else text=task.done ? bytes(task.done) : std::wstring(mrText(L"正在统计…"));
+        if (task.rate) text+=L"  ·  "+bytes(task.rate)+L"/s";
+        if (auto seconds=task.remaining()) {
+            wchar_t clock[40]{};
+            std::swprintf(clock,std::size(clock),L"%llu:%02u:%02u",
+                static_cast<unsigned long long>(seconds/3600),unsigned(seconds/60%60),unsigned(seconds%60));
+            text+=std::wstring(mrText(L"　剩余 "))+clock;
+        }
+        return text;
+    }
+    void label(HDC dc,const std::wstring& value,int left,int right,int mid,int size,COLORREF color,bool center=false) const {
+        RECT area{px(left),px(mid-11),px(right),px(mid+11)};
+        auto font=CreateFontW(-px(size),0,0,0,size>12?FW_SEMIBOLD:FW_NORMAL,0,0,0,DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        const auto old=SelectObject(dc,font);
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,color);
+        DrawTextW(dc,value.c_str(),-1,&area,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS|(center?DT_CENTER:DT_LEFT));
+        SelectObject(dc,old);
+        if (font) DeleteObject(font);
+    }
+    void draw(HDC dc) const {
+        constexpr auto blue=RGB(71,76,203),ink=RGB(32,36,63),dim=RGB(89,95,120);
+        const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+        const auto pen=SelectObject(dc,GetStockObject(DC_PEN));
+        SetDCBrushColor(dc,RGB(255,255,255));
+        SetDCPenColor(dc,RGB(205,210,236));
+        RoundRect(dc,0,0,px(width),px(height),px(24),px(24));
+        SelectObject(dc,pen);
+        SelectObject(dc,brush);
+        if (notice) label(dc,mrText(L"已取消"),8,width-8,17,13,dim,true);
+        if (snapshot.tasks.empty()) return;
+        const int top=notice?34:0;
+        for (int i=0;i<static_cast<int>(snapshot.tasks.size());++i) {
+            const auto& task=snapshot.tasks[i];
+            const int mid=top+i*row+row/2;
+            const auto percent=task.percent();
+            const auto progress=percent<0 ? std::wstring(mrText(L"正在粘贴…")) : std::to_wstring(percent)+L"%";
+            if (!expanded) {
+                auto title=percent<0 ? progress : std::wstring(mrText(L"正在粘贴…"))+L"  "+progress;
+                if (snapshot.tasks.size()>1) title+=L"  ×"+std::to_wstring(snapshot.tasks.size());
+                label(dc,title,8,width-8,mid,13,blue,true);
+                break;
+            }
+            auto name=historyPaths(task.name);
+            if (task.count>1) name=(name.empty()?L"":name+L"  ·  ")+mrText(L"{0} 项",std::to_wstring(task.count));
+            if (name.empty()) name=mrText(L"文件");
+            label(dc,name,14,width-143,mid-10,13,ink);
+            label(dc,progress,width-143,width-42,mid-10,13,blue,true);
+            label(dc,details(task),14,width-42,mid+10,12,dim);
+            if (requests.contains(task.id)) label(dc,L"…",width-40,width-8,mid,14,dim,true);
+        }
+    }
+    void paint(HWND window) const {
+        PAINTSTRUCT paint{};
+        const auto target=BeginPaint(window,&paint);
+        if (window==frame) {
+            const auto dc=CreateCompatibleDC(target);
+            const auto bitmap=CreateCompatibleBitmap(target,px(width),px(height));
+            if (dc && bitmap) {
+                const auto old=SelectObject(dc,bitmap);
+                draw(dc);
+                BitBlt(target,0,0,px(width),px(height),dc,0,0,SRCCOPY);
+                SelectObject(dc,old);
+            }
+            if (bitmap) DeleteObject(bitmap);
+            if (dc) DeleteDC(dc);
+        } else {
+            RECT area{};
+            GetClientRect(window,&area);
+            FillRect(target,&area,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+            label(target,L"×",0,30,15,20,RGB(89,95,120),true);
+        }
+        EndPaint(window,&paint);
+    }
+    void cancel(const std::string& id) {
+        if (id.empty() || requests.contains(id) || confirmed.contains(id)) return;
+        const auto space=snapshot.space;
+        {
+            const std::scoped_lock lock(pending->mutex);
+            if (!pending->paste.contains(space,id) || GetTickCount64()>pending->pasteSample+1600) return;
+        }
+        try {
+            requests.emplace(id,explorer_paste::background([port=port,id,space] {
+                return dropCommand(port,L"/cancel-paste",id,{},"path",std::nullopt,space);
+            }));
+            InvalidateRect(frame,nullptr,FALSE);
+        } catch (...) { /* The original job remains visible and cancellable. */ }
+    }
+    static LRESULT CALLBACK procedure(HWND window,UINT msg,WPARAM arg,LPARAM value) {
+        if (msg==WM_NCCREATE) SetWindowLongPtrW(window,GWLP_USERDATA,
+            reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(value)->lpCreateParams));
+        auto self=reinterpret_cast<PastePanel*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+        if (!self) return DefWindowProcW(window,msg,arg,value);
+        if (msg==WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg==WM_ERASEBKGND) return 1;
+        if (msg==WM_PAINT) { self->paint(window); return 0; }
+        if (msg==WM_CLOSE) return 0;
+        if (window==self->frame) return panelProcedure(window,msg,arg,value);
+        if (msg==WM_CANCELMODE || msg==WM_CAPTURECHANGED) {
+            self->pressed.clear();
+            if (msg==WM_CANCELMODE && GetCapture()==window) ReleaseCapture();
+        }
+        if (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONUP) {
+            for (const auto& button:self->buttons) if (button.handle==window) {
+                if (msg==WM_LBUTTONDOWN) {
+                    self->pressed=button.id;
+                    SetCapture(window);
+                } else {
+                    const auto id=std::exchange(self->pressed,std::string{});
+                    RECT area{};
+                    const bool same=GetCapture()==window && id==button.id && IsWindowVisible(window) &&
+                        GetClientRect(window,&area) && PtInRect(&area,{GET_X_LPARAM(value),GET_Y_LPARAM(value)});
+                    if (GetCapture()==window) ReleaseCapture();
+                    if (same && ordinaryInputDesktop()) self->cancel(id);
+                }
+                break;
+            }
+            return 0;
+        }
+        return DefWindowProcW(window,msg,arg,value);
+    }
+    static void hideButton(Button& button) {
+        if (button.handle && IsWindowVisible(button.handle)) {
+            if (GetCapture()==button.handle) ReleaseCapture();
+            ShowWindow(button.handle,SW_HIDE);
+        }
+    }
+    void hide() {
+        hoverUntil=0;
+        pressed.clear();
+        for (auto& button:buttons) hideButton(button);
+        if (frame && IsWindowVisible(frame)) ShowWindow(frame,SW_HIDE);
+    }
+    void layoutButtons(POINT pt,LONG x,LONG y) {
+        for (size_t i=0;i<buttons.size();++i) {
+            auto& button=buttons[i];
+            if (!expanded || i>=snapshot.tasks.size() || requests.contains(snapshot.tasks[i].id)) {
+                hideButton(button);
+                button.id.clear();
+                continue;
+            }
+            if (!button.handle) button.handle=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
+                L"MouseRoamPasteProgress",mrText(L"取消"),WS_POPUP,0,0,1,1,frame,nullptr,instance,this);
+            if (!button.handle) continue;
+            const LONG left=x+px(width-39),top=y+px((notice?34:0)+static_cast<int>(i)*row+(row-30)/2);
+            const RECT next{left,top,left+px(30),top+px(30)};
+            RECT old{};
+            const bool moved=!GetWindowRect(button.handle,&old) || !EqualRect(&old,&next);
+            if (moved || button.id!=snapshot.tasks[i].id) {
+                hideButton(button);
+                button.id=snapshot.tasks[i].id;
+                button.waitForExit=PtInRect(&next,pt);
+            }
+            // A new task sliding under a stationary pointer must not inherit
+            // the previous click, even if the user double-clicked.
+            if (button.waitForExit && PtInRect(&next,pt)) continue;
+            button.waitForExit=false;
+            if (!IsWindowVisible(button.handle)) SetWindowPos(button.handle,HWND_TOPMOST,
+                left,top,px(30),px(30),SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        }
+    }
+public:
+    void init(HINSTANCE module,HWND owner,INTERNET_PORT endpoint,PendingDrop& data) {
+        instance=module;
+        port=endpoint;
+        pending=&data;
+        WNDCLASSW wc{};
+        wc.hInstance=module;
+        wc.lpfnWndProc=procedure;
+        wc.hCursor=LoadCursorW(nullptr,IDC_HAND);
+        wc.lpszClassName=L"MouseRoamPasteProgress";
+        if (!RegisterClassW(&wc)) return;
+        frame=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            wc.lpszClassName,L"MouseRoam",WS_POPUP,0,0,1,1,owner,nullptr,module,this);
+        if (frame && !SetLayeredWindowAttributes(frame,0,255,LWA_ALPHA))
+            DestroyWindow(std::exchange(frame,nullptr));
+    }
+    bool active() const {
+        return frame && (revision!=pending->pasteRevision.load() || !snapshot.tasks.empty() ||
+                         !requests.empty() || !confirmed.empty());
+    }
+    void sync(const RECT* pet,const RECT& relay,bool busy,bool managed) {
+        if (!frame) return;
+        const auto now=GetTickCount64();
+        bool dirty=false;
+        if (revision!=pending->pasteRevision.load()) {
+            const std::scoped_lock lock(pending->mutex);
+            if (snapshot.space!=pending->paste.space) {
+                pressed.clear();
+                requests.clear();
+                confirmed.clear();
+                hoverUntil=0;
+            }
+            snapshot=pending->paste;
+            revision=pending->pasteRevision.load();
+            sampled=pending->pasteSample;
+            dirty=true;
+        }
+        if (managed && snapshot.space.empty()) snapshot.tasks.clear();
+        if (now>sampled+1600) snapshot.tasks.clear();
+        for (auto it=requests.begin();it!=requests.end();) {
+            if (it->second.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) { ++it; continue; }
+            try {
+                if (it->second.get()==202) confirmed[it->first]=now+1250;
+            } catch (...) { /* No acknowledgement. Permit another attempt. */ }
+            it=requests.erase(it);
+            dirty=true;
+        }
+        if (!confirmed.empty()) {
+            std::erase_if(snapshot.tasks,[&](const auto& t){return confirmed.contains(t.id);});
+            if (std::erase_if(confirmed,[&](const auto& entry){return entry.second<=now;})) dirty=true;
+        }
+        notice=!confirmed.empty();
+        if (!notice && snapshot.tasks.empty()) {
+            if (IsWindowVisible(frame)) hide();
+            return;
+        }
+        POINT pt{};
+        if (busy || !ordinaryInputDesktop() || !GetCursorPos(&pt)) { hide(); return; }
+        auto monitor=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize=sizeof(info);
+        if (!GetMonitorInfoW(monitor,&info)) { hide(); return; }
+        const auto area=info.rcWork;
+        const bool byPet=pet && MonitorFromRect(pet,MONITOR_DEFAULTTONULL)==monitor;
+        RECT old{};
+        GetWindowRect(frame,&old);
+        const bool shown=IsWindowVisible(frame);
+        if ((byPet && PtInRect(pet,pt)) || (shown && PtInRect(&old,pt)) || !pressed.empty()) hoverUntil=now+360;
+        expanded=hoverUntil>now && !snapshot.tasks.empty();
+        if (byPet && !expanded && !notice) {
+            if (shown) hide();
+            return;
+        }
+        dpi=std::max(96u,GetDpiForWindow(frame));
+        const int count=static_cast<int>(snapshot.tasks.size());
+        const int available=MulDiv(area.bottom-area.top,96,dpi)-(notice?34:0)-8;
+        row=expanded?std::clamp(available/count,40,54):34;
+        height=(notice?34:0)+(expanded?count:std::min(count,1))*row;
+        width=std::min(expanded?410:180,MulDiv(area.right-area.left,96,dpi));
+        const LONG w=px(width), h=px(height);
+        const LONG center=byPet?(pet->left+pet->right)/2:(area.left+area.right)/2;
+        LONG x=std::clamp(center-w/2,area.left,std::max(area.left,area.right-w));
+        LONG y=area.top+px(12);
+        if (byPet) y=pet->top-h>=area.top ? pet->top-h : pet->bottom;
+        y=std::clamp(y,area.top,std::max(area.top,area.bottom-h));
+        const RECT proposed{x,y,x+w,y+h};
+        RECT overlap{};
+        if (IntersectRect(&overlap,&relay,&proposed)) {
+            const int gap=px(6);
+            if (relay.bottom+gap+h<=area.bottom) y=relay.bottom+gap;
+            else if (relay.top-gap-h>=area.top) y=relay.top-gap-h;
+            else if (relay.right+gap+w<=area.right) x=relay.right+gap;
+            else if (relay.left-gap-w>=area.left) x=relay.left-gap-w;
+            else { hide(); return; }
+        }
+        const RECT next{x,y,x+w,y+h};
+        if (!shown || !EqualRect(&next,&old)) {
+            if (!SetWindowPos(frame,HWND_TOPMOST,x,y,w,h,SWP_SHOWWINDOW|SWP_NOACTIVATE)) { hide(); return; }
+            auto region=CreateRoundRectRgn(0,0,w+1,h+1,px(24),px(24));
+            if (region && !SetWindowRgn(frame,region,TRUE)) DeleteObject(region);
+            dirty=true;
+        }
+        if (dirty) InvalidateRect(frame,nullptr,FALSE);
+        layoutButtons(pt,x,y);
+    }
+};
+
 class App {
     HINSTANCE instance;
     INTERNET_PORT port;
@@ -1059,6 +1597,7 @@ class App {
     attachment::PasteReceipt pasteReceipt;
     std::vector<HWND> handoffWindows;
     std::optional<IncomingFile> incoming;
+    std::wstring incomingSpace;
     std::string armedIncoming;
     bool draggingIncoming = false;
     HWND edgeWindow = nullptr;
@@ -1075,6 +1614,7 @@ class App {
     std::optional<Placement> customPosition;
     std::optional<POINT> dragOffset;
     POINT lastDragPoint{};
+    std::optional<POINT> lastPanelCursor;
     Appearance current = Appearance::Hidden;
     RECT currentFrame{};
     BYTE currentOpacity = 0;
@@ -1086,6 +1626,7 @@ class App {
     DWORD visualScale = 100;
     bool submitting = false;
     bool pastingClipboard = false;
+    std::wstring pasteSpace;
     HWND historyTarget = nullptr, historyFocus = nullptr;
     DWORD historyThread = 0;
     ULONGLONG historyDeadline = 0;
@@ -1093,15 +1634,22 @@ class App {
     std::wstring historyGeneration;
     HWND lastExternalForeground = nullptr;
     std::unique_ptr<explorer_paste::Shortcut> explorerShortcut;
-    struct Attachment {
-        attachment::Selection selection;
-        std::future<AttachmentResult> task;
-        ULONGLONG started;
+    struct Transfer {
+        std::future<AttachmentResult> work;
         std::optional<AttachmentResult> result;
-        bool progressShown = false;
-        bool invalid = false;
+        std::shared_ptr<std::atomic<bool>> cancelled;
     };
-    std::optional<Attachment> attachmentJob;
+    PastePanel pastePanel;
+    file_relay::List relays;
+    file_relay::Panel relayPanel{relays};
+    std::map<std::string,Transfer> transfers;
+    DWORD publishedSequence = 0;
+    std::wstring publishedSpace;
+    bool publishedFromDrag=false;
+    bool revokePublished=false;
+    std::string newestDrag;
+    ULONGLONG lastSample = 0;
+    POINT petStart{};
 
     static LRESULT CALLBACK ownerProcedure(HWND handle, UINT message, WPARAM first, LPARAM second) {
         if (message == WM_NCCREATE) {
@@ -1124,6 +1672,11 @@ class App {
                 app->beginPetDrag();
                 return 0;
             case WM_LBUTTONUP:
+                if (app->dragOffset && !app->relays.tasks.empty()) {
+                    POINT point{};
+                    if (GetCursorPos(&point) && std::abs(point.x-app->petStart.x)<5 && std::abs(point.y-app->petStart.y)<5)
+                        app->relayPanel.reopen(point);
+                }
                 app->refreshPanel(false, false);
                 app->endPetDrag();
                 return 0;
@@ -1182,7 +1735,7 @@ class App {
             reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(second)->lpCreateParams));
         const auto app = reinterpret_cast<App*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
         if (app && message == WM_LBUTTONDOWN) {
-            if (!app->isHandoffWindow(handle) || GetMessageExtraInfo() == 0x43535052) app->startIncoming(handle);
+            app->startIncoming(handle,static_cast<std::uintptr_t>(GetMessageExtraInfo()));
             return 0;
         }
         if (message == WM_CLOSE) { ShowWindow(handle, SW_HIDE); return 0; }
@@ -1222,9 +1775,8 @@ class App {
                 status = {static_cast<Connection>(first & 7), static_cast<Focus>(second & 3), (second & 4) != 0,
                     (second & 8) != 0, (second & 16) != 0, (second & 32) != 0, (second & 64) != 0,
                     static_cast<LayoutEdge>((second >> 7) & 7), static_cast<TransferNotice>((second >> 10) & 7),
-                    static_cast<InputNotice>((second >> 13) & 3), first >> 3};
-                if (attachmentJob && (status.connection != Connection::Online || status.paused || status.peerPaused))
-                    attachmentJob->invalid = true;
+                    static_cast<InputNotice>((second >> 13) & 7), first >> 3};
+                if (!relayAvailable()) refreshRelays();
                 if (before.edge != status.edge) {
                     stopArrival();
                     if (edgeWindow) ShowWindow(edgeWindow, SW_HIDE);
@@ -1261,18 +1813,36 @@ class App {
                 {
                     const std::scoped_lock lock(pending.mutex);
                     incoming = pending.incoming;
+                    incomingSpace = pending.incomingSpace;
                 }
                 if (incomingWindow) InvalidateRect(incomingWindow, nullptr, TRUE);
                 prepareHandoff();
                 return 0;
             }
+            case copyFailureMessage: {
+                std::wstring space;
+                {
+                    const std::scoped_lock lock(pending.mutex);
+                    space=pending.copyFailureSpace;
+                }
+                reportPasteFailure(first==413?"limit":"source",static_cast<DWORD>(second),space);
+                return 0;
+            }
             case clipboardResultMessage:
                 pastingClipboard = false;
-                if (first != 202) MessageBoxW(owner, mrText(L"文件未保存。请确认对侧仍在线、文件未更改，并检查目标目录权限。"),
+                if (explorerShortcut) explorerShortcut->setFolderTask(nullptr);
+                refreshExplorerPaste();
+                if (pasteSpace!=clipboardGeneration()) return 0;
+                if (first==507) {
+                    reportPasteFailure("space",GetClipboardSequenceNumber(),pasteSpace);
+                    return 0;
+                }
+                if (first != 202 && first != 204) MessageBoxW(owner, mrText(L"文件未保存。请确认对侧仍在线、文件未更改，并检查目标目录权限。"),
                     mrText(L"跨屏文件剪贴板"), MB_OK | MB_ICONWARNING);
                 return 0;
             case clipboardHistoryMessage: applyClipboardHistory(); return 0;
             case explorerPasteMessage:
+                if (first==4) return confirmFolderRepeat();
                 if (first==3) {
                     if (hintStyle.reason != "input") clearAttachmentHint();
                 }
@@ -1295,7 +1865,12 @@ class App {
             }
             case WM_TIMER:
                 if (first == historyTimer) { finishHistoryPaste(); return 0; }
-                if (first == petInteractionTimer && attachmentJob) finishAttachment();
+                if (first == petInteractionTimer) {
+                    refreshRelays();
+                    RECT pet{};
+                    if (pastePanel.active()) pastePanel.sync(visiblePetRect(pet) && !relayPanel.shown() && !attachmentHint ? &pet : nullptr,
+                        relayPanel.bounds(),draggingIncoming || relayPanel.inDrag() || dragOffset.has_value(),managedWindow());
+                }
                 if (first == activityTimer) {
                     refreshPanel();
                     if ((!trayReady && GetTickCount64() >= trayRetryAt) || trayByPet != usePetVoice()) updateTray();
@@ -1387,8 +1962,10 @@ class App {
         AppendMenuW(menu, MF_STRING | (clipboardEnabled ? MF_CHECKED : 0), ToggleClipboard, mrText(L"同步文件剪贴板"));
         AppendMenuW(menu, MF_STRING, OpenClipboardHistory, mrText(L"剪贴板历史"));
         const auto ticket = currentAttachment();
+        const auto relayTitle=std::wstring(mrText(L"文件接力"))+L"  "+std::to_wstring(relays.tasks.size());
+        AppendMenuW(menu, MF_STRING | (relays.tasks.empty()?MF_GRAYED:0), OpenRelay, relayTitle.c_str());
         AppendMenuW(menu, MF_STRING | (ticket && !pastingClipboard ? 0 : MF_GRAYED), PrepareAttachment,
-            attachmentJob ? mrText(L"正在准备附件…") : mrText(L"准备聊天附件"));
+            mrText(L"准备聊天附件"));
         AppendMenuW(menu, MF_STRING | (hasFile && !pastingClipboard ? 0 : MF_GRAYED), PasteClipboard, mrText(L"粘贴对侧文件到…"));
         AppendMenuW(menu, MF_STRING, TogglePet, hidden ? mrText(L"显示桌宠") : mrText(L"隐藏桌宠"));
         AppendMenuW(menu, MF_STRING | (onLeft ? MF_CHECKED : 0), PlaceLeft, mrText(L"左下角"));
@@ -1425,6 +2002,13 @@ class App {
             case ToggleImageClipboard: toggleMediaClipboard(true, !imageClipboardEnabled); break;
             case ToggleClipboard: toggleClipboard(!clipboardEnabled); break;
             case PasteClipboard: pasteClipboard(); break;
+            case OpenRelay: {
+                POINT at{};
+                GetCursorPos(&at);
+                relayPanel.reopen(at);
+                relays.expanded=relays.tasks.size()>1;
+                break;
+            }
             case PrepareAttachment:
                 if (ticket) beginAttachment(*ticket);
                 break;
@@ -1698,6 +2282,7 @@ class App {
 
     void receiveClipboard(std::string id, std::wstring directory, std::wstring generation) {
         pastingClipboard = true;
+        pasteSpace=generation;
         std::thread([owner = owner, port = port, id = std::move(id), directory = std::move(directory), generation = std::move(generation)] {
             const auto code = dropCommand(port, L"/paste-file-clipboard", id, directory, "directory", std::nullopt, generation);
             PostMessageW(owner, clipboardResultMessage, code, 0);
@@ -1708,7 +2293,7 @@ class App {
         if (status.connection != Connection::Online || (needsFocus && !canPasteFile(status,false)) ||
             status.paused || status.peerPaused) return {};
         const std::scoped_lock lock(pending.mutex);
-        if (!pending.clipboardEnabled || !pending.clipboardFile || pending.clipboardFile->folder ||
+        if (!pending.clipboardEnabled || !pending.clipboardFile ||
             !pending.nativePasteSequence || *pending.nativePasteSequence != GetClipboardSequenceNumber() ||
             (managedWindow() && pending.clipboardGeneration.empty())) return {};
         return attachment::Selection{pending.clipboardFile->id,pending.clipboardGeneration,*pending.nativePasteSequence};
@@ -1719,6 +2304,13 @@ class App {
         if (generation!=pending.clipboardGeneration) return;
         pasteReceipt.begin(reason,generation,hint,GetTickCount64());
         pending.pasteCheck.emplace(pasteReceipt.json(),generation);
+    }
+
+    void reportPasteFailure(const std::string& reason,DWORD sequence,const std::wstring& space) {
+        if (!relayAvailable() || !sequence || sequence!=GetClipboardSequenceNumber() ||
+            (managedWindow() && space.empty()) || space!=clipboardGeneration() || !ordinaryInputDesktop()) return;
+        recordPaste(reason,space);
+        showBubble(sequence,reason);
     }
 
     void movedPasteHint(const std::string& reason, std::string_view anchor) {
@@ -1738,19 +2330,6 @@ class App {
         if (!status.inputAt) return; // v6 has no notice identity.
         const std::scoped_lock lock(pending.mutex);
         pending.inputHint = HintReceipt{status.inputAt,result};
-    }
-
-    static bool ordinaryInputDesktop() {
-        const auto active = OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
-        if (!active) return false;
-        wchar_t currentName[256]{}, activeName[256]{};
-        DWORD needed = 0;
-        const bool safe = GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,
-                currentName,sizeof(currentName),&needed) &&
-            GetUserObjectInformationW(active,UOI_NAME,activeName,sizeof(activeName),&needed) &&
-            lstrcmpiW(currentName,L"Default") == 0 && lstrcmpiW(currentName,activeName) == 0;
-        CloseDesktop(active);
-        return safe;
     }
 
     bool visiblePetRect(RECT& rect) const {
@@ -1787,7 +2366,7 @@ class App {
     void refreshInputHint() {
         const bool showing = hintStyle.reason == "input";
         if (!showing && status.input == InputNotice::None) return;
-        const bool busy = (attachmentHint && !showing) || attachmentJob || pastingClipboard || draggingIncoming || submitting;
+        const bool busy = (attachmentHint && !showing) || pastingClipboard || draggingIncoming || submitting;
         if (busy || status.transfer == TransferNotice::Pending) recordInputHint(HintResult::Busy);
         switch (inputHintAction(status,GetTickCount64(),pending.inputUntil.load(),showing,busy)) {
             case HintAction::Clear: clearAttachmentHint(); break;
@@ -1800,28 +2379,13 @@ class App {
     }
 
     bool updateHintText(bool byPet, LONG maxWidth) {
-        const auto message = hintLabel(hintStyle.reason,status,byPet);
-        if (message.empty()) return false;
-        const auto dc = GetDC(attachmentHint);
-        if (!dc) return false;
-        const auto oldFont = SelectObject(dc,hintStyle.font);
-        const LONG padding = 2*hintStyle.px(14)+2;
-        RECT size{0,0,std::min<LONG>(hintStyle.px(360),maxWidth-padding),0};
-        const auto measured = size.right > 0 && DrawTextW(dc,message.c_str(),-1,&size,DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(dc,oldFont);
-        ReleaseDC(attachmentHint,dc);
-        if (!measured || size.right <= 0 || size.bottom <= 0 ||
-            !SetWindowTextW(attachmentHint,message.c_str())) return false;
-        hintStyle.size = {size.right+padding,size.bottom+3*hintStyle.px(9)};
-        hintStyle.painted = false;
-        hintStyle.language = native_language::language().load();
-        return true;
+        return measureHint(attachmentHint,hintStyle,hintLabel(hintStyle.reason,status,byPet),maxWidth);
     }
 
     void positionAttachmentHint() {
         if (!attachmentHint) return;
         const bool input = hintStyle.reason == "input";
-        if (GetTickCount64() >= (input ? pending.inputUntil.load() : hintDeadline) || (!input && GetClipboardSequenceNumber() != hintSequence) ||
+        if (!ordinaryInputDesktop() || GetTickCount64() >= (input ? pending.inputUntil.load() : hintDeadline) || (!input && GetClipboardSequenceNumber() != hintSequence) ||
             status.connection != Connection::Online) { clearAttachmentHint(); return; }
         const auto missed = [&] {
             if (input) recordInputHint(HintResult::Missed);
@@ -1912,64 +2476,282 @@ class App {
         return attachmentHint && IsWindowVisible(attachmentHint) ? (hintByPet ? "pet" : "pointer") : "missed";
     }
 
-    void beginAttachment(const attachment::Selection& ticket) {
-        if (pastingClipboard || attachmentJob) return;
-        const auto current = currentAttachment();
-        if (!current || !attachment::allowed(ticket,*current,true)) return;
-        clearAttachmentHint();
-        try {
-            attachmentJob.emplace(Attachment{ticket,explorer_paste::background([port=port,ticket] {
-                return prepareAttachment(port,ticket);
-            }),GetTickCount64(),std::nullopt});
-        } catch (...) {
-            recordPaste("failed",ticket.space,showBubble(ticket.sequence,"failed"));
-            return;
-        }
-        pastingClipboard = true;
-        recordPaste("preparing",ticket.space);
+    bool relayAvailable() const {
+        return status.connection==Connection::Online && !status.paused && !status.peerPaused;
     }
 
-    void finishAttachment() {
-        auto& job = *attachmentJob;
-        // Once requested the destination is the clipboard. Moving the pointer,
-        // switching chats and unrelated input do not select a paste target.
-        if (currentAttachment(false) != job.selection) job.invalid = true;
-        if (!job.invalid && !job.result &&
-            job.task.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            try { job.result = job.task.get(); } catch (...) { job.result.emplace(); }
-            if (job.result->changed) job.invalid = true;
+    void recordDrag(const char* reason, const std::wstring& space) {
+        if (managedWindow() && space.empty()) return;
+        const std::scoped_lock lock(pending.mutex);
+        pending.dragCheck.emplace(std::string("{\"reason\":\"")+reason+"\"}",space);
+    }
+
+    void releaseRelay(const std::string& id, const std::wstring& space) {
+        try {
+            explorer_paste::background([port=port,id,space] {
+                dropCommand(port,L"/cancel-relay",id,{},"path",std::nullopt,space);
+            });
+        } catch (...) { /* The source and server also enforce expiry. */ }
+    }
+
+    void removeRelay(std::string id, bool expired=false) {
+        const auto task=relays.find(id);
+        if (task==relays.tasks.end()) return;
+        if (expired && task->published && task->published==publishedSequence) revokePublished=true;
+        if (auto job=transfers.find(id); job!=transfers.end()) job->second.cancelled->store(true);
+        releaseRelay(id,task->selection.space);
+        transfers.erase(id);
+        relays.erase(id);
+        pending.hasRelay=!relays.tasks.empty();
+    }
+
+    void startRelay(file_relay::Batch& task) {
+        using file_relay::Phase;
+        task.phase=Phase::Preparing;
+        task.progress=-1;
+        task.seen=GetTickCount64();
+        task.paths.clear();
+        task.receipt.reset();
+        relays.reopen();
+        pending.hasRelay=true;
+        try {
+            auto cancelled=std::make_shared<std::atomic<bool>>(false);
+            transfers.emplace(task.id(),Transfer{explorer_paste::background([port=port,task,cancelled]{
+                return prepareAttachment(port,task,*cancelled);
+            }),std::nullopt,cancelled});
+            if (!task.drag) recordPaste("preparing",task.selection.space);
+        } catch (...) {
+            task.phase=Phase::Failed;
+            if (!task.drag) recordPaste("failed",task.selection.space);
         }
-        const auto now = GetTickCount64();
-        DWORD published = 0;
-        if (!job.invalid && job.result && !job.result->files.empty() && now - job.result->checked < 1500) {
-            // A clipboard observer can hold OpenClipboard momentarily. Retry
-            // only this publication, never the transfer or the user's key.
-            if (!writeHistoryFiles(owner,job.result->files,job.selection.sequence,&published)
-                && now - job.result->checked < 640 && currentAttachment(false) == job.selection) return;
-        } else if (!job.invalid && !job.result) {
-            if (!job.progressShown && now - job.started >= 1000) {
-                showBubble(job.selection.sequence,"preparing");
-                job.progressShown = true;
-            }
+    }
+
+    bool addRelay(file_relay::Batch task, POINT at) {
+        using file_relay::Admission;
+        const auto admission=relays.add(std::move(task));
+        relayPanel.reopen(at);
+        if (admission==Admission::Full) {
+            relays.expanded=true;
+            relayPanel.notify(mrText(L"已保留 10 批，请先取走或移除一批"));
+        }
+        return admission==Admission::Added;
+    }
+
+    void beginAttachment(const attachment::Selection& ticket) {
+        if (pastingClipboard || !relayAvailable()) return;
+        const auto current=currentAttachment();
+        if (!current || !attachment::allowed(ticket,*current,true)) return;
+        file_relay::Batch task;
+        task.selection=ticket;
+        {
+            const std::scoped_lock lock(pending.mutex);
+            if (!pending.clipboardFile || !pending.clipboardEnabled || pending.clipboardFile->id!=ticket.id ||
+                pending.clipboardGeneration!=ticket.space || pending.nativePasteSequence!=ticket.sequence) return;
+            task.count=pending.clipboardFile->count;
+            task.name=pending.clipboardFile->name;
+            task.folder=pending.clipboardFile->folder;
+            task.bytes=pending.clipboardFile->size;
+        }
+        if (attachment::attachmentLimit(task.bytes,task.count)) {
+            reportPasteFailure("attachment-limit",ticket.sequence,ticket.space);
             return;
         }
-        if (explorerShortcut) {
+        POINT pt{};
+        const auto focus=GetForegroundWindow();
+        RECT frame{};
+        if (focus && GetWindowRect(focus,&frame))
+            pt={(frame.left+frame.right)/2,(frame.top+frame.bottom)/2};
+        else GetCursorPos(&pt);
+        if (addRelay(std::move(task),pt)) startRelay(relays.tasks.back());
+    }
+
+    bool prepareDragRelay(const IncomingFile& descriptor, POINT pt, const std::wstring& space) {
+        if (!relayAvailable() || (managedWindow() && space.empty()) || space!=clipboardGeneration()) return false;
+        if (attachment::attachmentLimit(descriptor.size,descriptor.count)) {
+            reportPasteFailure("attachment-limit",GetClipboardSequenceNumber(),space);
+            return false;
+        }
+        file_relay::Batch task;
+        task.selection={descriptor.id,space,GetClipboardSequenceNumber()};
+        task.name=descriptor.name;
+        task.folder=descriptor.folder;
+        task.count=descriptor.count;
+        task.bytes=descriptor.size;
+        task.drag=true;
+        // Dragging never claims an existing user clipboard. Only a vacant
+        // clipboard or our previous drag publication is replaceable.
+        if (CountClipboardFormats()!=0 && !(publishedFromDrag && publishedSequence &&
+            task.selection.sequence==publishedSequence && GetClipboardOwner()==owner)) task.selection.sequence=0;
+        if (!addRelay(std::move(task),pt)) return false;
+        if (relays.tasks.size()>1) relays.expanded=true;
+        newestDrag=descriptor.id;
+        startRelay(relays.tasks.back());
+        return true;
+    }
+
+    bool canUseRelay(const file_relay::Batch& task) {
+        if (!relayAvailable()) return false;
+        const std::scoped_lock lock(pending.mutex);
+        return pending.clipboardGeneration==task.selection.space && (task.drag || pending.clipboardEnabled);
+    }
+
+    void dragRelay(const file_relay::Ids& ids) {
+        if (ids.empty() || draggingIncoming || !ordinaryInputDesktop()) return;
+        bool folder=false;
+        for (const auto& id:ids) {
+            const auto task=relays.find(id);
+            if (task==relays.tasks.end() || !task->ready() || !canUseRelay(*task)) return;
+            folder|=task->folder;
+        }
+        auto paths=relays.collect(ids);
+        if (paths.empty()) return;
+        const auto space=relays.find(ids.front())->selection.space;
+        const auto file=new IncomingDataObject(std::move(paths));
+        const auto source=new IncomingDropSource(file->currentPhase(),[this,ids] {
+            if (!ordinaryInputDesktop()) return true;
+            for (const auto& id:ids) {
+                const auto task=relays.find(id);
+                if (task==relays.tasks.end() || !task->ready() || !canUseRelay(*task)) return true;
+            }
+            return false;
+        });
+        DWORD effect=DROPEFFECT_NONE;
+        const auto result=DoDragDrop(file,source,DROPEFFECT_COPY,&effect);
+        const bool released=file->currentPhase()==DropPhase::Released;
+        const bool accepted=released && result==DRAGDROP_S_DROP && file->accepted(effect);
+        recordDrag(accepted?"accepted":released?"rejected":"cancelled",space);
+        source->Release();
+        file->Release();
+        if (accepted) {
+            for (const auto& id:ids) removeRelay(id);
+        } else if (released && !relays.tasks.empty()) relayPanel.notify(folder ?
+            mrText(L"若不支持文件夹，请拖到桌面或文件夹") : mrText(L"未接收，可换个位置重试"));
+    }
+
+    void handleRelay(file_relay::Intent action) {
+        using namespace file_relay;
+        if (action.kind==Action::Drag) return dragRelay(action.ids);
+        if (action.ids.size()!=1) return;
+        const auto& id=action.ids.front();
+        const auto task=relays.find(id);
+        if (task==relays.tasks.end()) return;
+        if (action.kind==Action::Changed) {
+            if (task->published && task->published==publishedSequence) revokePublished=true;
+            task->phase=Phase::Failed;
+            task->receipt.reset();
+            task->paths.clear();
+            task->published=0;
+            return;
+        }
+        if (action.kind==Action::Remove) return removeRelay(id);
+        if (!canUseRelay(*task) || !ordinaryInputDesktop()) return;
+        if (action.kind==Action::Retry && task->phase==Phase::Failed) startRelay(*task);
+    }
+
+    void finishRelay(file_relay::Batch& task, ULONGLONG now) {
+        const auto item=transfers.find(task.id());
+        if (item==transfers.end()) return;
+        auto& transfer=item->second;
+        if (!transfer.result) {
+            if (transfer.work.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) return;
+            try { transfer.result=transfer.work.get(); } catch (...) { transfer.result.emplace(); }
+        }
+        auto& result=*transfer.result;
+        if (result.overLimit) {
+            task.phase=file_relay::Phase::Expired;
+            transfers.erase(item);
+            reportPasteFailure("attachment-limit",task.drag?GetClipboardSequenceNumber():task.selection.sequence,task.selection.space);
+            return;
+        }
+        DWORD published=0;
+        if (!result.paths.empty() && result.publish && now-result.checked<1500 &&
+            (task.drag ? task.id()==newestDrag : currentAttachment(false)==task.selection)) {
+            // Never republish an earlier task after a new copy, even when
+            // HTTP responses arrive out of order. Retry only OpenClipboard.
+            const std::scoped_lock lock(pending.mutex);
+            const auto selected=pending.clipboardFile ? pending.clipboardFile->id : std::string{};
+            if (task.eligibleForPaste(GetClipboardSequenceNumber(),pending.clipboardGeneration,selected,newestDrag,
+                    pending.clipboardBlocked || (!task.drag && !pending.clipboardEnabled))) {
+                if (!writeHistoryFiles(owner,result.files,task.selection.sequence,&published) &&
+                    now-result.checked<640) return;
+                if (published && GetClipboardSequenceNumber()==published && GetClipboardOwner()==owner) {
+                    task.published=published;
+                    pending.relaySequence=published;
+                    pending.nativePasteSequence.reset();
+                    publishedSequence=published;
+                    publishedSpace=task.selection.space;
+                    publishedFromDrag=task.drag;
+                    revokePublished=false;
+                }
+            }
+        }
+        task.paths=std::move(result.paths);
+        task.receipt=std::move(result.receipt);
+        task.phase=task.paths.empty()?file_relay::Phase::Failed:file_relay::Phase::Ready;
+        task.seen=now;
+        transfers.erase(item);
+        relays.remaining=file_relay::lifetime;
+        if (task.published && explorerShortcut) {
             explorerShortcut->setCandidate(std::nullopt);
             explorerShortcut->set(nullptr);
         }
-        const bool owns = published && GetClipboardSequenceNumber()==published &&
-            GetClipboardOwner()==owner && IsClipboardFormatAvailable(CF_HDROP);
-        if (owns) {
-            // Ctrl+V is now entirely native, including subsequent pastes.
-            recordPaste("ready",job.selection.space,showBubble(published,"ready"));
-        } else if (job.invalid || published || currentAttachment(false) != job.selection) {
-            clearAttachmentHint();
-            recordPaste("changed",job.selection.space);
-        } else {
-            recordPaste("failed",job.selection.space,showBubble(job.selection.sequence,"failed"));
+        if (!task.drag) {
+            const auto anchor=relayPanel.shown()?(relayPanel.atPet()?"pet":"pointer"):"missed";
+            if (task.published) recordPaste("ready",task.selection.space,anchor);
+            else if (!task.ready()) recordPaste("failed",task.selection.space,anchor);
+            else recordPaste("changed",task.selection.space);
         }
-        attachmentJob.reset();
-        pastingClipboard = false;
+    }
+
+    void refreshPublication() {
+        if (!publishedSequence) return;
+        if (GetClipboardSequenceNumber()!=publishedSequence || GetClipboardOwner()!=owner) {
+            publishedSequence=0;
+            return;
+        }
+        {
+            const std::scoped_lock lock(pending.mutex);
+            if (!relayAvailable() || publishedSpace!=pending.clipboardGeneration ||
+                (!publishedFromDrag && !pending.clipboardEnabled)) revokePublished=true;
+        }
+        if (revokePublished && OpenClipboard(owner)) {
+            if (GetClipboardSequenceNumber()==publishedSequence && GetClipboardOwner()==owner &&
+                IsClipboardFormatAvailable(excludedClipboardFormat()) && EmptyClipboard()) publishedSequence=0;
+            CloseClipboard();
+        }
+    }
+
+    void refreshRelays() {
+        using namespace file_relay;
+        refreshPublication();
+        if (relays.tasks.empty() && !relayPanel.shown()) return;
+        const auto now=GetTickCount64();
+        {
+            const std::scoped_lock lock(pending.mutex);
+            if (pending.sampled>lastSample && pending.relaySpace==pending.clipboardGeneration) {
+                lastSample=pending.sampled;
+                for (auto& task:relays.tasks) {
+                    if (task.selection.space!=pending.relaySpace) continue;
+                    const auto state=std::find_if(pending.states.begin(),pending.states.end(),
+                        [&](const auto& state){return state.id==task.id();});
+                    if (state!=pending.states.end()) task.observe(*state,lastSample);
+                    else if (task.ready() && lastSample>task.seen+3000) task.phase=Phase::Expired;
+                }
+            }
+        }
+        Ids expired;
+        for (auto& task:relays.tasks) {
+            if (!canUseRelay(task) || task.phase==Phase::Expired) {
+                expired.push_back(task.id());
+                continue;
+            }
+            if (task.busy()) finishRelay(task,now);
+        }
+        for (const auto& id:expired) removeRelay(id,true);
+        if (!expired.empty()) refreshPublication();
+        RECT pet{};
+        relayPanel.sync(visiblePetRect(pet)?&pet:nullptr,draggingIncoming ||
+            (attachmentHint && hintStyle.reason=="input") || !ordinaryInputDesktop());
     }
 
     std::optional<std::pair<std::string, DWORD>> shortcutSelection() {
@@ -1980,35 +2762,69 @@ class App {
         return std::pair{pending.clipboardFile->id, *pending.nativePasteSequence};
     }
 
+    bool confirmFolderRepeat() {
+        if (!explorerShortcut || !pastingClipboard || !ordinaryInputDesktop()) return false;
+        const auto task=explorerShortcut->currentFolderTask();
+        if (!task || task->generation!=pasteSpace || explorer_paste::currentFocus()!=task->target.focus) return false;
+        const auto target=explorer_paste::resolve(task->target.focus);
+        if (explorer_paste::currentFocus()!=task->target.focus || explorerShortcut->currentFolderTask()!=task) return false;
+        const auto sequence=GetClipboardSequenceNumber();
+        const std::unique_lock lock(pending.mutex,std::try_to_lock);
+        if (!lock || !pending.clipboardFile || !pending.nativePasteSequence || !pending.clipboardEnabled ||
+            pending.clipboardBlocked) return false;
+        return attachment::sameFolderPaste(task->ticket(),task->target,
+            target,attachment::Selection{pending.clipboardFile->id,pending.clipboardGeneration,*pending.nativePasteSequence},
+            sequence,pending.clipboardSample,GetTickCount64(),pastingClipboard && canPasteFile(status,false) && relayAvailable());
+    }
+
     void refreshExplorerPaste() {
-        const auto ticket = pastingClipboard && !attachmentJob ? std::nullopt : currentAttachment();
+        auto ticket = currentAttachment();
+        if (pastingClipboard) {
+            if (explorerShortcut) {
+                const auto task=explorerShortcut->currentFolderTask();
+                if (task && ticket!=task->ticket())
+                    explorerShortcut->setFolderTask(nullptr);
+            }
+            ticket.reset();
+        }
+        if (!ticket && canPasteFile(status,false) && relayAvailable()) {
+            const std::scoped_lock lock(pending.mutex);
+            if (pending.clipboardEnabled && !pending.clipboardBlocked && (!managedWindow() || !pending.clipboardGeneration.empty()))
+                ticket=pending.failedCopy.current(GetClipboardSequenceNumber(),GetTickCount64());
+        }
         if (ticket && !explorerShortcut)
             explorerShortcut=std::make_unique<explorer_paste::Shortcut>(owner,explorerPasteMessage);
         if (explorerShortcut) explorerShortcut->setCandidate(ticket);
-        if (attachmentJob) {
-            // Keep a matching offer armed so another Ctrl+V while downloading
-            // cannot paste unrelated old local content or start a second job.
-            if (explorerShortcut) explorerShortcut->set(nullptr);
-            return;
-        }
-        const auto selection = shortcutSelection();
-        const auto focus = selection ? explorer_paste::currentFocus(true) : std::nullopt;
+        const auto focus = ticket ? explorer_paste::currentFocus(true) : std::nullopt;
         const auto target = focus && focus->control ? explorer_paste::resolve(*focus) : std::nullopt;
-        if (!selection || !target || GetClipboardSequenceNumber() != selection->second) {
+        if (!ticket || !target || GetClipboardSequenceNumber() != ticket->sequence) {
             if (explorerShortcut) explorerShortcut->set(nullptr);
             return;
         }
-        if (!explorerShortcut) explorerShortcut = std::make_unique<explorer_paste::Shortcut>(owner, explorerPasteMessage);
         explorerShortcut->set(std::make_shared<explorer_paste::ArmedPaste>(explorer_paste::ArmedPaste{
-            *target, selection->second, selection->first, GetTickCount64(), clipboardGeneration()}));
+            *target, ticket->sequence, ticket->id, GetTickCount64(), ticket->space}));
     }
 
     void dispatchPaste() {
         if (!explorerShortcut) return;
         const auto request = explorerShortcut->take();
         if (!request) return;
+        if (request->route==attachment::Route::Warning) {
+            std::string reason;
+            {
+                const std::scoped_lock lock(pending.mutex);
+                const auto ticket=pending.failedCopy.current(GetClipboardSequenceNumber(),GetTickCount64());
+                if (!ticket || ticket->id!=request->selection || ticket->space!=request->generation ||
+                    ticket->sequence!=request->clipboardSequence || !pending.clipboardEnabled) return;
+                reason=pending.failedCopy.reason;
+                pending.failedCopy.ticket.reset();
+            }
+            refreshExplorerPaste();
+            reportPasteFailure(reason,request->clipboardSequence,request->generation);
+            return;
+        }
         if (request->route==attachment::Route::Prepare) {
-            if (!pastingClipboard && !attachmentJob)
+            if (!pastingClipboard)
                 beginAttachment({request->selection,request->generation,request->clipboardSequence});
             return;
         }
@@ -2024,7 +2840,7 @@ class App {
             MessageBoxW(owner, mrText(L"接收目录或剪贴板刚刚发生变化。请重新粘贴。"), mrText(L"跨屏文件剪贴板"), MB_OK | MB_ICONINFORMATION);
             return;
         }
-        explorerShortcut->set(nullptr);
+        explorerShortcut->setFolderTask(request);
         receiveClipboard(request->selection, target->directory, generation);
     }
 
@@ -2096,29 +2912,86 @@ class App {
         else hideHandoff();
     }
 
-    void startIncoming(HWND window) {
-        if (!incoming || draggingIncoming) return;
-        const auto descriptor = *incoming;
-        if (isHandoffWindow(window)) {
-            if (armedIncoming != descriptor.id) return;
+    void startIncoming(HWND window, std::uintptr_t buttonTag) {
+        using namespace file_relay;
+        if (!incoming || draggingIncoming || relayPanel.inDrag() ||
+            relays.find(incoming->id)!=relays.tasks.end() || !relayAvailable()) return;
+        const auto descriptor=*incoming;
+        const auto space=incomingSpace;
+        const auto bridged=isHandoffWindow(window);
+        const auto origin=bridged?originFor(buttonTag,descriptor.id):Origin::Unknown;
+        if (bridged) {
+            if (armedIncoming!=descriptor.id || origin==Origin::Unknown || !descriptor.handoff) return;
             hideHandoff();
         }
-        const auto file = new IncomingDataObject(descriptor, [port = port](const auto& id, const auto& path, auto index) {
-            return dropCommand(port, L"/stage-shell-drop", id, path, "path", index) == 202;
+        const auto notice=status.inputAt;
+        const auto current=[&] {
+            if (!relayAvailable() || !incoming || *incoming!=descriptor || incomingSpace!=space ||
+                (bridged && armedIncoming!=descriptor.id) || !ordinaryInputDesktop() ||
+                (status.inputAt && notice!=status.inputAt)) return false;
+            const std::scoped_lock lock(pending.mutex);
+            return pending.incoming==descriptor && pending.incomingSpace==space;
+        };
+        const auto file=new IncomingDataObject(descriptor,[port=port,space](const auto& id,const auto& path,auto index) {
+            return dropCommand(port,L"/stage-shell-drop",id,path,"path",index,space)==202;
         });
-        const auto source = new IncomingDropSource(file->currentPhase(), [this, id = descriptor.id] {
-            return !incoming || incoming->id != id;
+        draggingIncoming=true;
+        Gesture gesture{origin,screen_edge::dragTag(screen_edge::DragButton::Release,descriptor.id)};
+        DragHint hint(instance);
+        const auto overLimit=attachment::attachmentLimit(descriptor.size,descriptor.count);
+        ReleaseWitness witness(gesture);
+        const auto target=[&]() -> std::optional<Client> {
+            const auto pt=witness.release();
+            if (!gesture.shown || !pt || !current() || (GetAsyncKeyState(VK_ESCAPE)&0x8000)) return {};
+            return ordinaryClient(*pt);
+        };
+        const auto source=new IncomingDropSource(file->currentPhase(),[&] {
+            return !current() || (GetAsyncKeyState(VK_ESCAPE)&0x8000);
+        },[&](DWORD effect) {
+            // Never advertise a replacement for a direct drop, and never
+            // change OLE's effect. The pointer is ours only with a visible hint.
+            POINT pt{};
+            if (effect==DROPEFFECT_NONE && gesture.canShow() && (GetAsyncKeyState(VK_LBUTTON)&0x8000) &&
+                !file->attempted() && !file->reportedEffect() && current() &&
+                (!managedWindow() || !space.empty()) && space==clipboardGeneration() && GetCursorPos(&pt)) {
+                if (const auto client=ordinaryClient(pt); client && hint.show(pt,overLimit) && gesture.canShow()) {
+                    gesture.present(client);
+                    SetCursor(LoadCursorW(nullptr,overLimit?IDC_NO:IDC_HAND));
+                    return true;
+                }
+            }
+            gesture.present({});
+            hint.hide();
+            return false;
+        },[&] {
+            gesture.requestDrop(target());
+            hint.hide();
         });
-        draggingIncoming = true;
-        DWORD effect = DROPEFFECT_NONE;
-        const auto result = DoDragDrop(file, source, DROPEFFECT_COPY, &effect);
-        const bool staged = file->anyReady();
-        const bool delivered = result == DRAGDROP_S_DROP && file->ready() && file->accepted(effect);
+        DWORD effect=DROPEFFECT_NONE;
+        const auto result=DoDragDrop(file,source,DROPEFFECT_COPY,&effect);
+        witness.stop();
+        hint.hide();
+        const auto end=result==DRAGDROP_S_DROP?End::Dropped:result==DRAGDROP_S_CANCEL?End::Cancelled:End::Error;
+        const bool staged=file->anyReady();
+        const bool delivered=end==End::Dropped && file->ready() && file->accepted(effect);
+        const bool cancelled=file->currentPhase()==DropPhase::Cancelled;
+        // A rejected target may retain IDataObject. Close its staging gate
+        // before allowing an independent preparation of that same selection.
+        if (!staged) file->currentPhase()=DropPhase::Cancelled;
+        const auto reason=gesture.outcome(end,cancelled,file->attempted(),
+            effect!=DROPEFFECT_NONE || file->reportedEffect(),delivered,current(),target());
         source->Release();
         file->Release();
-        draggingIncoming = false;
-        const auto route = staged ? (delivered ? L"/finish-shell-drop" : L"/fail-shell-drop") : L"/cancel-drag";
-        dropCommand(port, route, descriptor.id);
+        draggingIncoming=false;
+        if (std::string_view(reason)=="preparing" && witness.release()) {
+            if (prepareDragRelay(descriptor,*witness.release(),space)) {
+                recordDrag("preparing",space);
+                return;
+            }
+            recordDrag(relays.tasks.size()>=capacity?"full":"unavailable",space);
+        } else recordDrag(reason,space);
+        const auto route=staged?(delivered?L"/finish-shell-drop":L"/fail-shell-drop"):L"/cancel-drag";
+        dropCommand(port,route,descriptor.id,{},"path",std::nullopt,space);
     }
 
     void publishEdge(std::string body, bool immediate = false) {
@@ -2139,7 +3012,7 @@ class App {
         if (!edgeWindow) return;
         if (edgeLeaveAfter && GetTickCount64() >= edgeLeaveAfter) publishEdge({}, true);
         const bool held = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        const bool eligible = edge && held && status.connection == Connection::Online && status.focus == Focus::Local
+        const bool eligible = edge && held && !relayPanel.inDrag() && status.connection == Connection::Online && status.focus == Focus::Local
             && !status.paused && !status.peerPaused;
         POINT point{};
         const auto area = eligible && GetCursorPos(&point) ? dragWorkArea(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)) : std::nullopt;
@@ -2174,7 +3047,7 @@ class App {
             const int dpi = static_cast<int>(GetDpiForWindow(feeding));
             const auto px = [dpi](int n) { return MulDiv(n, dpi ? dpi : 96, 96); };
             SetWindowPos(feeding, nullptr, 0, 0, px(390), px(170), SWP_NOMOVE | SWP_NOZORDER);
-            feedback = CreateWindowExW(0, L"STATIC", mrText(L"将文件拖到这里，最多 16 个。"), WS_VISIBLE | WS_CHILD,
+            feedback = CreateWindowExW(0, L"STATIC", mrText(L"将文件拖到这里，最多 64 个。"), WS_VISIBLE | WS_CHILD,
                 px(18), px(22), px(345), px(58), feeding, nullptr, instance, nullptr);
             const auto button = CreateWindowExW(0, L"BUTTON", mrText(L"查看传输状态"), WS_VISIBLE | WS_CHILD | WS_TABSTOP,
                 px(18), px(83), px(122), px(28), feeding, reinterpret_cast<HMENU>(OpenStatus), instance, nullptr);
@@ -2190,7 +3063,7 @@ class App {
         auto body = encodeDroppedPaths(drop);
         DragFinish(drop);
         if (submitting) return;
-        if (body.empty()) { SetWindowTextW(feedback, mrText(L"请选择 1 至 16 个普通文件。")); return; }
+        if (body.empty()) { SetWindowTextW(feedback, mrText(L"请选择 1 至 64 个普通文件。")); return; }
         if (status.connection != Connection::Online) { SetWindowTextW(feedback, mrText(L"Mac 离线，连接后可发送。")); return; }
         {
             const std::scoped_lock lock(pending.mutex);
@@ -2204,6 +3077,7 @@ class App {
         POINT point{};
         if (visualRingOnly || dragOffset || current == Appearance::Hidden || !GetCursorPos(&point)) return;
         dragOffset = POINT{point.x - currentFrame.left, point.y - currentFrame.top};
+        petStart=point;
         lastDragPoint = point;
         petFrames.gazeX = 0;
         petFrames.gazeY = 0;
@@ -2270,6 +3144,12 @@ class App {
         // A failed cursor query must not move the visible pet to the monitor
         // containing (0,0) just before a notice uses the pet as its anchor.
         if (!GetCursorPos(&point)) return;
+        // The interaction timer only tracks hover and drag. Frame, display,
+        // foreground and arrival updates must still run with a stationary cursor.
+        if (!redraw && !updateForeground && !dragOffset && !arrivalStarted &&
+            current != Appearance::Hidden && lastPanelCursor &&
+            point.x == lastPanelCursor->x && point.y == lastPanelCursor->y) return;
+        lastPanelCursor = point;
         const auto monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
@@ -2436,6 +3316,8 @@ public:
             target->Release();
             if (FAILED(registered)) return 2;
         }
+        pastePanel.init(instance,owner,port,pending);
+        relayPanel.init(instance,owner,[this](auto action){ handleRelay(std::move(action)); });
         icon = makeTrayIcon();
         updateTray();
         if (!SetTimer(owner, activityTimer, 120, nullptr) || !SetTimer(owner, petInteractionTimer, 32, nullptr)) return 2;

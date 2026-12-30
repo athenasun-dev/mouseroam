@@ -26,12 +26,13 @@ export function preferencesPath() {
 }
 
 function validValue(key, value) {
+  if (key === 'macLockBinding') return value === null || validFingerprint(value);
   if (clipboardKeys.has(key) || /^(?:text|image|file)Clipboard(?:Send|Receive|History)$/.test(key)) return typeof value === 'boolean';
   if (key === 'clipboardFileRefs') return value === null || (value
     && typeof value.epoch === 'string' && /^[a-f0-9]{32}$/.test(value.epoch)
     && Array.isArray(value.entries) && value.entries.length <= 30
     && value.entries.every((entry) => typeof entry?.id === 'string' && /^[a-f0-9]{32}$/.test(entry.id)
-      && Array.isArray(entry.paths) && entry.paths.length >= 1 && entry.paths.length <= 16
+      && Array.isArray(entry.paths) && entry.paths.length >= 1 && entry.paths.length <= 64
       && entry.paths.every((path) => typeof path === 'string' && path.length <= 4096 && isAbsolute(path) && !path.includes('\0'))));
   if (key === 'petVisible' || key === 'petReducedMotion') return typeof value === 'boolean';
   if (key === 'petSkin') return isPetSkin(value);
@@ -87,6 +88,7 @@ function reason(code) {
 
 export async function openPreferences({ path, defaults, apply, activeShortcuts, platform = process.platform === 'darwin' ? 'mac' : 'windows' }) {
   let saved = {};
+  let petSettings;
   let writeable = true;
   let queue = Promise.resolve();
   try {
@@ -156,6 +158,7 @@ export async function openPreferences({ path, defaults, apply, activeShortcuts, 
         throw reason('settings-unavailable');
       }
       saved = next;
+      petSettings = undefined;
     }
     apply(key, value);
     return read();
@@ -163,6 +166,13 @@ export async function openPreferences({ path, defaults, apply, activeShortcuts, 
 
   return {
     read,
+    readPet() {
+      if (!petSettings) {
+        const {petVisible,petScale,petSkin,petReducedMotion} = read();
+        petSettings = Object.freeze({petVisible,petScale,petSkin,petReducedMotion});
+      }
+      return petSettings;
+    },
     canPersist: () => writeable,
     async trust(id) {
       if (!writeable || !validFingerprint(id)) return 'unavailable';

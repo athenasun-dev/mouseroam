@@ -149,12 +149,15 @@ final class FinderFilePaste: @unchecked Sendable {
         let id: String?
         let blocked: Bool
         let folder: Bool?
+        let failure: String?
     }
 
     // Optional so the Finder-only integration fixture has no desktop dependencies.
     var attachmentSelection: ((String?) -> Void)?
     var preparingAttachment: (() -> Bool)?
     var beginAttachment: ((String, Int) -> Bool)?
+    var supportsRelayFolders = false
+    var allowsFailedAttachment: (() -> Bool)?
     private var eligibleAttachment: String?
 
     private struct Binding {
@@ -162,6 +165,7 @@ final class FinderFilePaste: @unchecked Sendable {
         let clipboard: Int
         let target: FinderPasteTarget
         let sampledAt: TimeInterval
+        let workspace: String?
     }
 
     private let port: UInt16
@@ -174,12 +178,16 @@ final class FinderFilePaste: @unchecked Sendable {
     private var inFlight = false
     private var online = false
     private var generation = 0
+    private var workspace: String?
     private var lastClipboard: Int?
     private var lastSelection: String?
+    private var lastFailureID: String?
+    private var failure: (id: String, reason: String, revision: Int, until: TimeInterval)?
     private var eligibleClipboard: Int?
     private var clipboardEnabled = false
     private var binding: Binding?
     private var pasting = false
+    private var pendingPaste: (binding: Binding, task: URLSessionDataTask)?
     private var swallowed: Set<KeyOrigin> = []
 
     init(port: UInt16, board: NSPasteboard = .general,
@@ -200,11 +208,14 @@ final class FinderFilePaste: @unchecked Sendable {
         guard online != ready else { return }
         online = ready
         generation += 1
+        pendingPaste = nil
+        workspace = nil
         clipboardEnabled = false
         inFlight = false
         binding = nil
         lastClipboard = ready ? board.changeCount : nil
         lastSelection = nil
+        failure = nil
         eligibleClipboard = nil
         eligibleAttachment = nil
         attachmentSelection?(nil)
@@ -218,7 +229,7 @@ final class FinderFilePaste: @unchecked Sendable {
     }
 
     private func request(_ route: String, body: Data? = nil) -> URLRequest {
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(route)")!, timeoutInterval: body == nil ? 1 : 310)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(route)")!, timeoutInterval: route == "paste-file-clipboard" ? 86_400 : body == nil ? 1 : 2)
         request.setValue(ProcessInfo.processInfo.environment["CROSSSCREEN_APP_SESSION"], forHTTPHeaderField: "X-CrossScreen-Session")
         request.setValue("1", forHTTPHeaderField: "X-CrossScreen-Native")
         if let body {
@@ -238,15 +249,22 @@ final class FinderFilePaste: @unchecked Sendable {
             let reply = response as? HTTPURLResponse
             let selection = reply?.statusCode == 200 && reply?.url == request.url
                 ? data.flatMap { try? JSONDecoder().decode(Selection.self, from: $0) } : nil
-            DispatchQueue.main.async { self?.received(selection, epoch: epoch) }
+            let stamp = reply?.value(forHTTPHeaderField: "X-MR-Generation")
+            DispatchQueue.main.async { self?.received(selection, epoch: epoch, stamp: stamp) }
         }.resume()
     }
 
-    private func received(_ selection: Selection?, epoch: Int) {
+    private func received(_ selection: Selection?, epoch: Int, stamp: String?) {
         guard epoch == generation, online else { return }
+        if let pendingPaste, pendingPaste.binding.workspace != stamp || selection?.enabled != true
+            || selection?.id != pendingPaste.binding.id || selection?.failure != nil || selection?.blocked != false {
+            self.pendingPaste = nil
+        }
+        workspace = stamp
         clipboardEnabled = selection?.enabled == true
         guard let selection, selection.enabled else {
             binding = nil
+            failure = nil
             eligibleAttachment = nil
             attachmentSelection?(nil)
             if selection != nil { lastSelection = nil; lastClipboard = nil; eligibleClipboard = nil }
@@ -257,12 +275,38 @@ final class FinderFilePaste: @unchecked Sendable {
         let previous = lastClipboard
         lastClipboard = count
         if selection.id != lastSelection {
+            binding = nil
             eligibleClipboard = selection.id != nil && (previous == nil || previous == count) ? count : nil
         }
         lastSelection = selection.id
         if eligibleClipboard != count || selection.blocked { eligibleClipboard = nil }
-        eligibleAttachment = eligibleClipboard == count && selection.folder != true ? selection.id : nil
-        attachmentSelection?(eligibleAttachment)
+        // A failed selection is a short-lived guard against pasting the
+        // previous clipboard. Never pass its ID to a file or relay command.
+        if let reason = selection.failure, let id = selection.id {
+            eligibleAttachment = nil
+            attachmentSelection?(nil)
+            if lastFailureID != id {
+                lastFailureID = id
+                failure = nil
+                binding = nil
+                if (reason == "limit" || reason == "source"), id.utf8.count == 32,
+                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                   eligibleClipboard == count {
+                    failure = (id, reason, count, ProcessInfo.processInfo.systemUptime + 10)
+                }
+            }
+            guard let failure, failure.id == id, failure.revision == count, eligibleClipboard == count,
+                  ProcessInfo.processInfo.systemUptime < failure.until else {
+                self.failure = nil
+                binding = nil
+                inFlight = false
+                return
+            }
+        } else {
+            failure = nil
+            eligibleAttachment = eligibleClipboard == count && (supportsRelayFolders || selection.folder != true) ? selection.id : nil
+            attachmentSelection?(eligibleAttachment)
+        }
         guard !pasting, let id = selection.id, eligibleClipboard == count, let process = foreground() else {
             binding = nil
             inFlight = false
@@ -273,8 +317,9 @@ final class FinderFilePaste: @unchecked Sendable {
             DispatchQueue.main.async {
                 guard let self, self.generation == epoch else { return }
                 self.inFlight = false
+                guard selection.failure == nil || self.failure?.id == id else { return }
                 self.binding = target.map {
-                    Binding(id: id, clipboard: count, target: $0, sampledAt: ProcessInfo.processInfo.systemUptime)
+                    Binding(id: id, clipboard: count, target: $0, sampledAt: ProcessInfo.processInfo.systemUptime, workspace: stamp)
                 }
             }
         }
@@ -286,12 +331,104 @@ final class FinderFilePaste: @unchecked Sendable {
         return flags.subtracting(.maskControl).union(.maskCommand)
     }
 
+    private func showFailure(_ reason: String) {
+        guard online, let body = try? JSONEncoder().encode(["reason": reason]) else { return }
+        var post = request("native-paste-check", body: body)
+        if let workspace { post.setValue(workspace, forHTTPHeaderField: "X-MR-Generation") }
+        http.dataTask(with: post).resume()
+    }
+
+    func relayPress(id: String, sequence: Int) {
+        struct Press: Encodable { let id: String; let sequence: Int }
+        guard online, eligibleAttachment == id, board.changeCount == sequence,
+              let body = try? JSONEncoder().encode(Press(id: id, sequence: sequence)) else { return }
+        // Bind the selection on the current worker immediately. Only the
+        // receiving UI can request bytes or publish the verified result.
+        var post = request("relay-press", body: body)
+        if let workspace { post.setValue(workspace, forHTTPHeaderField: "X-MR-Generation") }
+        post.timeoutInterval = 2
+        let epoch = generation, stamp = workspace
+        http.dataTask(with: post) { [weak self] _, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            DispatchQueue.main.async {
+                guard let self, self.generation == epoch, self.workspace == stamp, self.board.changeCount == sequence else { return }
+                if status == 413 { self.showFailure("attachment-limit") }
+                else if status != 202 { report("跨屏粘贴请求未受理，请重新粘贴") }
+            }
+        }.resume()
+    }
+
+    // Each check has one producer. Publish both success and failure promptly.
+    private final class RepeatCheck: @unchecked Sendable {
+        private let ready = DispatchSemaphore(value: 0)
+        private var matches = false
+        func finish(_ value: Bool) { matches = value; ready.signal() }
+        func confirmed(by deadline: DispatchTime) -> Bool {
+            ready.wait(timeout: deadline) == .success && matches
+        }
+    }
+
+    // A new press after key-up must not paste a previous local file while
+    // this exact remote selection is still being saved in the same folder.
+    // Only this repeat path checks AX and the local worker in parallel.
+    // On any uncertainty leave the shortcut to the foreground application.
+    private func repeatsPendingPaste() -> Bool {
+        guard let (binding, task) = pendingPaste, task.state == .running,
+              clipboardEnabled, lastSelection == binding.id, workspace == binding.workspace,
+              eligibleClipboard == binding.clipboard, board.changeCount == binding.clipboard,
+              foreground() == binding.target.process else { return false }
+        let deadline = DispatchTime.now() + .milliseconds(30)
+        let target = RepeatCheck(), source = RepeatCheck()
+        resolverQueue.async(qos: .userInitiated) { [locate] in
+            target.finish(DispatchTime.now() < deadline && locate(binding.target.process) == binding.target)
+        }
+        var check = request("native-finder-paste")
+        check.cachePolicy = .reloadIgnoringLocalCacheData
+        if let stamp = binding.workspace { check.setValue(stamp, forHTTPHeaderField: "X-MR-Generation") }
+        let probe = http.dataTask(with: check) { [url = check.url] data, response, _ in
+            guard let reply = response as? HTTPURLResponse, reply.statusCode == 200, reply.url == url,
+                  reply.value(forHTTPHeaderField: "X-MR-Generation") == binding.workspace,
+                  let data, let selection = try? JSONDecoder().decode(Selection.self, from: data) else {
+                source.finish(false)
+                return
+            }
+            source.finish(selection.enabled && !selection.blocked && selection.failure == nil && selection.id == binding.id)
+        }
+        probe.resume()
+        defer { probe.cancel() }
+        return target.confirmed(by: deadline) && source.confirmed(by: deadline)
+            && DispatchTime.now() <= deadline && task.state == .running && board.changeCount == binding.clipboard
+            && foreground() == binding.target.process
+    }
+
     func handlesPasteKey(down: Bool, flags: CGEventFlags, origin: KeyOrigin, allow: Bool) -> Bool {
         if !down { return swallowed.remove(origin) != nil }
         if swallowed.contains(origin) { return true }
         let modifiers = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
-        guard allow, online, !pasting,
+        guard allow, online,
               modifiers == .maskCommand || (origin == .peer && modifiers == .maskControl) else { return false }
+        if pasting {
+            guard repeatsPendingPaste() else { return false }
+            swallowed.insert(origin)
+            return true
+        }
+        if let failure {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now < failure.until, board.changeCount == failure.revision else {
+                self.failure = nil
+                binding = nil
+                return false
+            }
+            if let process = foreground() {
+                guard let binding, binding.target.process == process, binding.id == failure.id,
+                      binding.clipboard == failure.revision, now - binding.sampledAt < 0.40 else { return false }
+            } else if allowsFailedAttachment?() != true { return false }
+            self.failure = nil
+            binding = nil
+            swallowed.insert(origin)
+            showFailure(failure.reason)
+            return true
+        }
         if let id = eligibleAttachment, let count = eligibleClipboard {
             // A repeat while waiting must not start a second transfer, even
             // if the user just switched from a chat to a Finder window.
@@ -324,7 +461,7 @@ final class FinderFilePaste: @unchecked Sendable {
             DispatchQueue.main.async {
                 guard let self, self.generation == epoch else { return }
                 guard let target else { self.pasting = false; return }
-                let binding = Binding(id: id, clipboard: count, target: target, sampledAt: ProcessInfo.processInfo.systemUptime)
+                let binding = Binding(id: id, clipboard: count, target: target, sampledAt: ProcessInfo.processInfo.systemUptime, workspace: self.workspace)
                 self.commit(binding, current: target, epoch: epoch, historical: true)
             }
         }
@@ -332,21 +469,32 @@ final class FinderFilePaste: @unchecked Sendable {
 
     private func commit(_ binding: Binding, current: FinderPasteTarget?, epoch: Int, historical: Bool = false) {
         guard epoch == generation else { return }
-        guard online, (historical || lastSelection == binding.id), board.changeCount == binding.clipboard,
+        guard online, (historical || (lastSelection == binding.id && workspace == binding.workspace)),
+              board.changeCount == binding.clipboard,
               foreground() == binding.target.process, binding.target == current,
               let body = try? JSONEncoder().encode(["id": binding.id, "directory": binding.target.directory.path]) else {
             pasting = false
             report("Finder 的保存位置或剪贴板已变化，请重新粘贴")
             return
         }
-        let request = request("paste-file-clipboard", body: body)
-        http.dataTask(with: request) { [weak self] _, response, _ in
+        let stamp = workspace
+        var request = request("paste-file-clipboard", body: body)
+        if let stamp { request.setValue(stamp, forHTTPHeaderField: "X-MR-Generation") }
+        let task = http.dataTask(with: request) { [weak self] _, response, _ in
             let reply = response as? HTTPURLResponse
             DispatchQueue.main.async {
                 guard let self, self.generation == epoch else { return }
                 self.pasting = false
-                if reply?.statusCode != 202 { report("Finder 粘贴未保存，详情见状态页") }
+                self.pendingPaste = nil
+                guard self.workspace == stamp else { return }
+                switch reply?.statusCode {
+                case 202, 204: break
+                case 507: self.showFailure("space")
+                default: report("Finder 粘贴未保存，详情见状态页")
+                }
             }
-        }.resume()
+        }
+        if !historical { pendingPaste = (binding, task) }
+        task.resume()
     }
 }

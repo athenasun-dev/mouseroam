@@ -192,6 +192,25 @@ static void edgeHintProbe() {
 }
 
 int main() {
+    using Gate = screen_edge::DisplayGate;
+    for (unsigned i=0;i<32;++i) {
+        Gate gate{static_cast<Gate::Screen>(i&3),bool(i&4),bool(i&8),bool(i&16)};
+        assert(gate.blocked()==bool(i&28));
+        const bool expected=!(i&24) && gate.screen!=Gate::Screen::On;
+        assert(gate.request(20)==expected);
+        assert(!gate.request(21) && !gate.request(3019));
+        assert(gate.request(3020)==expected);
+        gate.observeUntil=6500;
+        assert(!gate.changed(Gate::Screen::Off,4400));
+        assert(gate.changed(Gate::Screen::On,4500));
+        assert(!gate.changed(Gate::Screen::On,4501));
+        gate.suspended=false;
+        assert(gate.blocked()==bool(i&20));
+        gate.locked=false;
+        assert(gate.blocked()==bool(i&16));
+        gate.observeUntil=7400;
+        assert(!gate.changed(Gate::Screen::On,7401));
+    }
     for (unsigned mask=0; mask<4; ++mask) {
         const screen_edge::LocalRepairs repaired{bool(mask&1),bool(mask&2)};
         std::vector<std::string_view> reported, expected;

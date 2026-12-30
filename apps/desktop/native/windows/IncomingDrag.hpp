@@ -26,6 +26,7 @@ struct IncomingFile {
     bool handoff = false;
     std::vector<DragEntry> entries;
     bool folder = false;
+    unsigned count = 1;
     bool operator==(const IncomingFile&) const = default;
 };
 
@@ -111,18 +112,28 @@ enum class DropPhase { Dragging, Released, Cancelled };
 class IncomingDropSource final : public DropComObject<IDropSource> {
     DropPhase& phase;
     std::function<bool()> cancelled;
+    std::function<bool(DWORD)> feedback;
+    std::function<void()> released;
 
 public:
-    IncomingDropSource(DropPhase& phase, std::function<bool()> cancelled)
-        : phase(phase), cancelled(std::move(cancelled)) {}
+    IncomingDropSource(DropPhase& phase, std::function<bool()> cancelled,
+                       std::function<bool(DWORD)> feedback={}, std::function<void()> released={})
+        : phase(phase), cancelled(std::move(cancelled)), feedback(std::move(feedback)), released(std::move(released)) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override { return query(id, IID_IDropSource, result); }
     HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
-        if (escape || cancelled()) { phase = DropPhase::Cancelled; return DRAGDROP_S_CANCEL; }
+        if (phase == DropPhase::Cancelled || escape || cancelled()) {
+            phase = DropPhase::Cancelled;
+            return DRAGDROP_S_CANCEL;
+        }
         if (keys & MK_LBUTTON) return S_OK;
         phase = DropPhase::Released;
+        if (released) released();
         return DRAGDROP_S_DROP;
     }
-    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
+        if (feedback && phase == DropPhase::Dragging && feedback(effect)) return S_OK;
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
 };
 
 class IncomingDataObject final : public DropComObject<IDataObject> {
@@ -134,13 +145,18 @@ private:
     DropPhase phase = DropPhase::Dragging;
     const Commit commit;
     std::wstring stagedTree;
+    // A second drag is a read-only snapshot of already verified local files.
+    // It never enters the virtual-file staging or cleanup paths.
+    std::vector<std::wstring> localFiles;
     const bool hasFolders;
     struct EntryStage {
         std::shared_ptr<StagedDrop> file;
         bool attempted = false;
     };
     std::vector<EntryStage> stages;
+    bool contentRequested = false;
     std::optional<DWORD> shellEffect;
+    bool everPerformed = false;
     const CLIPFORMAT descriptorFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
     const CLIPFORMAT contentsFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
     const CLIPFORMAT inDragFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_INDRAGLOOP));
@@ -159,7 +175,6 @@ private:
             stagedTree = std::move(directory);
         }
         std::vector<std::wstring> paths;
-        size_t chars = 1;
         for (std::size_t index = 0; index < stages.size(); ++index) {
             auto& stage = stages[index];
             if (!stage.attempted) {
@@ -175,9 +190,14 @@ private:
                     descriptor.entries.empty() ? std::nullopt : std::optional<std::size_t>(index));
             }
             if (!stage.file->ready) return STG_E_READFAULT;
-            chars += stage.file->path.size() + 1;
             paths.push_back(stage.file->path);
         }
+        return localDrop(paths, result);
+    }
+
+    static HRESULT localDrop(const std::vector<std::wstring>& paths, STGMEDIUM* result) {
+        size_t chars = 1;
+        for (const auto& path : paths) chars += path.size() + 1;
         HGLOBAL memory = GlobalAlloc(GHND, sizeof(DROPFILES) + chars * sizeof(wchar_t));
         if (!memory) return E_OUTOFMEMORY;
         auto* header = static_cast<DROPFILES*>(GlobalLock(memory));
@@ -218,6 +238,8 @@ private:
     }
 
 public:
+    explicit IncomingDataObject(std::vector<std::wstring> paths)
+        : descriptor{}, commit{}, localFiles(std::move(paths)), hasFolders(true) {}
     IncomingDataObject(IncomingFile descriptor, Commit commit)
         : descriptor(std::move(descriptor)), commit(std::move(commit)),
           hasFolders(this->descriptor.folder || std::any_of(this->descriptor.entries.begin(), this->descriptor.entries.end(),
@@ -238,6 +260,8 @@ public:
         for (const auto& stage : stages) if (stage.file && stage.file->ready) return true;
         return false;
     }
+    bool attempted() const { return contentRequested; }
+    bool reportedEffect() const { return everPerformed; }
     bool accepted(DWORD fallback) const { return (shellEffect.value_or(fallback) & DROPEFFECT_COPY) != 0; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override { return query(id, IID_IDataObject, result); }
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* request) override {
@@ -274,7 +298,12 @@ public:
             result->hGlobal = memory;
             return S_OK;
         }
+        if (phase == DropPhase::Cancelled) return E_ABORT;
+        if (!localFiles.empty() && request->cfFormat == CF_HDROP) return localDrop(localFiles, result);
         if (phase != DropPhase::Released) return E_PENDING;
+        // A failed temporary directory allocation is still a real request.
+        // Unlike hover format probes it must never start a second delivery.
+        contentRequested = true;
         if (request->cfFormat == CF_HDROP) return stageFolders(result);
         const auto index = static_cast<std::size_t>(request->lindex);
         auto& stage = stages[index];
@@ -317,6 +346,7 @@ public:
         if (medium->tymed != TYMED_HGLOBAL || GlobalSize(medium->hGlobal) < sizeof(DWORD)) return DV_E_TYMED;
         const auto value = static_cast<const DWORD*>(GlobalLock(medium->hGlobal));
         if (!value) return E_FAIL;
+        everPerformed |= *value != DROPEFFECT_NONE;
         if (format->cfFormat == logicalFormat || !shellEffect) shellEffect = *value;
         GlobalUnlock(medium->hGlobal);
         if (release) ReleaseStgMedium(medium);

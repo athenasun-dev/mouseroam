@@ -11,7 +11,7 @@ final class LocalCommandSession: NSObject, URLSessionTaskDelegate, Sendable {
 @MainActor
 final class FeedingView: NSVisualEffectView {
     private let title = NSTextField(labelWithString: mrText("向 Windows 发送文件"))
-    private let hint = NSTextField(wrappingLabelWithString: mrText("将文件拖到这里，最多 16 个。"))
+    private let hint = NSTextField(wrappingLabelWithString: mrText("将文件拖到这里，最多 64 个。"))
     private let chooseButton = NSButton(title: mrText("选择文件…"), target: nil, action: nil)
     private let cancelButton = NSButton(title: mrText("取消传输"), target: nil, action: nil)
     private var status = DesktopStatus.offline
@@ -84,7 +84,7 @@ final class FeedingView: NSVisualEffectView {
         guard acceptsDrop else { return nil }
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         let files = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL]
-        guard let files, (1...16).contains(files.count) else { return nil }
+        guard let files, (1...64).contains(files.count) else { return nil }
         return files
     }
 
@@ -116,7 +116,7 @@ final class FeedingView: NSVisualEffectView {
         guard acceptsDrop, let window else { return }
         let picker = NSOpenPanel()
         picker.title = mrText("选择要发送的文件")
-        picker.canChooseDirectories = false
+        picker.canChooseDirectories = true
         picker.allowsMultipleSelection = true
         picker.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, self.acceptsDrop else { return }
@@ -125,8 +125,8 @@ final class FeedingView: NSVisualEffectView {
     }
 
     private func submit(_ files: [URL]) {
-        guard (1...16).contains(files.count) else {
-            feedback = mrText("一次最多可发送 16 个文件。")
+        guard (1...64).contains(files.count) else {
+            feedback = mrText("一次最多可发送 64 个文件。")
             refresh()
             return
         }
@@ -170,7 +170,7 @@ final class FeedingView: NSVisualEffectView {
         else if let feedback { hint.stringValue = feedback }
         else if submitting { hint.stringValue = mrText("正在提交…") }
         else if let job = status.transfer { hint.stringValue = job.label }
-        else { hint.stringValue = status.connection == .online ? mrText("将文件拖到这里，最多 16 个。") : mrText("Windows 离线，连接后可发送。") }
+        else { hint.stringValue = status.connection == .online ? mrText("将文件拖到这里，最多 64 个。") : mrText("Windows 离线，连接后可发送。") }
         cancelButton.isHidden = status.transfer?.pending != true
         cancelButton.isEnabled = !submitting
         chooseButton.isEnabled = acceptsDrop

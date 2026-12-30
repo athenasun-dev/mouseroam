@@ -69,9 +69,41 @@ bool allowedPage(std::wstring_view page) {
     return page.empty() || page == L"settings" || page == L"transfer" || page == L"diagnostics" || page == L"clipboard-history" || page == L"quit";
 }
 
+constexpr std::wstring_view diagnosticPrefix = L"diagnostic-copy:";
+
+bool copyDiagnosticText(HWND owner, std::wstring_view text) {
+    if (text.size() > 8192 || !text.starts_with(L"MouseRoam v") ||
+        text.find(L'\n') == text.npos || text.find(L'\0') != text.npos) return false;
+    // Prepare the complete Unicode text before touching the existing clipboard.
+    HGLOBAL contents = GlobalAlloc(GHND, (2 * text.size() + 1) * sizeof(wchar_t));
+    if (!contents) return false;
+    auto out = static_cast<wchar_t*>(GlobalLock(contents));
+    if (!out) { GlobalFree(contents); return false; }
+    wchar_t previous = 0;
+    for (wchar_t c : text) {
+        if (c == L'\n' && previous != L'\r') *out++ = L'\r';
+        *out++ = previous = c;
+    }
+    *out = 0;
+    GlobalUnlock(contents);
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        // The normal clipboard monitor applies the user's sharing policy.
+        // Only the receiving side marks text to prevent a return trip.
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, contents)) {
+            contents = nullptr;
+            copied = true;
+        }
+        if (!CloseClipboard()) copied = false;
+    }
+    if (contents) GlobalFree(contents);
+    return copied;
+}
+
 class DesktopWindow {
     HWND window = nullptr, message = nullptr;
     Handle worker, input, output;
+    HMODULE browserLoader = nullptr;
     ComPtr<ICoreWebView2Environment> browser;
     ComPtr<ICoreWebView2Controller> historyController;
     HWND historyWindow = nullptr;
@@ -318,11 +350,13 @@ class DesktopWindow {
 
     void createBrowser() {
         loadingBrowser = true;
-        const auto loader = LoadLibraryExW((root / L"WebView2Loader.dll").c_str(), nullptr,
+        // Keep one module reference for the process, including retries after
+        // failed environment creation. Callbacks can outlive a single attempt.
+        if (!browserLoader) browserLoader = LoadLibraryExW((root / L"WebView2Loader.dll").c_str(), nullptr,
                                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         using CreateEnvironment = HRESULT (STDAPICALLTYPE*)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
-        const auto create = loader ? reinterpret_cast<CreateEnvironment>(GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions")) : nullptr;
+        const auto create = browserLoader ? reinterpret_cast<CreateEnvironment>(GetProcAddress(browserLoader, "CreateCoreWebView2EnvironmentWithOptions")) : nullptr;
         if (!create) { browserFailed(mrText(L"无法加载 WebView2 窗口组件。请检查应用文件。")); return; }
         wchar_t appData[32768]{};
         const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", appData, static_cast<DWORD>(std::size(appData)));
@@ -356,9 +390,16 @@ class DesktopWindow {
         openingMain = true;
         auto viewCompleted = eventHandler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
             [this,attempt=generation](HRESULT result, ICoreWebView2Controller* view) -> HRESULT {
-                if (closing || failed || generation!=attempt) return S_OK;
+                if (closing || failed || generation!=attempt) {
+                    if (view) view->Close();
+                    return S_OK;
+                }
                 openingMain = false;
-                if (FAILED(result) || !view) { fail(mrText(L"无法创建桌面窗口。")); return S_OK; }
+                if (FAILED(result) || !view) {
+                    if (view) view->Close();
+                    fail(mrText(L"无法创建桌面窗口。"));
+                    return S_OK;
+                }
                 controller = view;
                 layoutView();
                 if (FAILED(controller->get_CoreWebView2(web.GetAddressOf()))) {
@@ -473,6 +514,7 @@ class DesktopWindow {
                 if (!historyWindow || historyTicket!=id || closing) { if(view) view->Close(); return S_OK; }
                 ComPtr<ICoreWebView2> page;
                 if (FAILED(hr) || !view || FAILED(view->get_CoreWebView2(page.GetAddressOf()))) {
+                    if (view) view->Close();
                     dismissHistory(); return S_OK;
                 }
                 historyController=view;
@@ -501,6 +543,28 @@ class DesktopWindow {
         page->ExecuteScript(script.c_str(),nullptr);
     }
 
+    void diagnosticRequest(ICoreWebView2* page, ICoreWebView2WebMessageReceivedEventArgs* args,
+                           std::wstring_view source, std::wstring_view command) {
+        if (page != web.Get() || !login_item::mainDocument(source,url)) return;
+        command.remove_prefix(diagnosticPrefix.size());
+        if (command.size() < 17 || command[16] != L':') return;
+        const auto id = command.substr(0,16);
+        if (id.find_first_not_of(L"0123456789abcdef") != id.npos) return;
+        LPWSTR current = nullptr, json = nullptr;
+        const bool allowed = pageVisible && !splash.active && IsWindowVisible(window) && !IsIconic(window)
+            && SUCCEEDED(page->get_Source(&current)) && current && current == url + L"#diagnostics";
+        CoTaskMemFree(current);
+        // TryGetWebMessageAsString provides a null-terminated LPWSTR without
+        // a length. Check the JSON encoding too so embedded NUL cannot truncate a report.
+        const bool ok = allowed && SUCCEEDED(args->get_WebMessageAsJson(&json)) && json
+            && std::wstring_view(json).find(L"\\u0000") == std::wstring_view::npos
+            && copyDiagnosticText(window,command.substr(17));
+        CoTaskMemFree(json);
+        const auto script = L"window.dispatchEvent(new CustomEvent('mouseroam-diagnostic-copy',{detail:{id:'"
+            + std::wstring(id) + L"',ok:" + (ok ? L"true" : L"false") + L"}}));";
+        page->ExecuteScript(script.c_str(),nullptr);
+    }
+
     void configureView(ICoreWebView2* page=nullptr, unsigned id=0) {
         if (!page) page=web.Get();
         const auto problem=[this,id](const wchar_t* reason) {
@@ -525,6 +589,7 @@ class DesktopWindow {
                     if (id) {
                         if (std::wstring_view(signal)==L"history-close") PostMessageW(historyWindow,WM_CLOSE,0,0);
                     } else if (login_item::isCommand(signal)) loginRequest(sender,source,signal);
+                    else if (std::wstring_view(signal).starts_with(diagnosticPrefix)) diagnosticRequest(sender,args,source,signal);
                     else if (splash.active && std::wstring_view(signal)==L"content-ready") finishSplash();
                     else if (splash.active && std::wstring_view(signal)==L"launch-error") fail(mrText(L"无法启动后台，请检查本机权限和应用文件。"));
                 }

@@ -10,7 +10,7 @@
 
 ## How to report
 
-**MouseRoam has selected [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) for reports to project maintainers. The channel is not active yet.** Keep your report private until the repository's reporting option is available and verified. Do not post vulnerability details, reproduction steps or a proof of concept in a public issue, discussion or pull request.
+**MouseRoam has selected [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) for reports to project maintainers. Use the repository’s Security tab only if the private reporting option is available and verified.** If you cannot verify a private channel, keep your notes offline. Do not post vulnerability details, reproduction steps or a proof of concept in a public issue, discussion or pull request.
 
 Prepare a brief private note with the app version, operating system, feature involved, expected behavior and observed impact. Use invented names such as *Computer A* and *Computer B*. Avoid real data when describing what happened.
 

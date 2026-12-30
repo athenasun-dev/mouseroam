@@ -35,7 +35,7 @@ let generation=randomUUID(), switchingSpace=false, connected=false;
 let reason='上次使用', scanning=false, previousMatch, presence, presenceOwner;
 const loopback=process.env.CROSSSCREEN_DESKTOP_LOOPBACK==='1';
 const clipboardWrites=new Set(['/native-text-clipboard','/native-image-clipboard','/clear-image-clipboard',
-  '/copy-file-clipboard','/paste-file-clipboard','/paste-attachment-clipboard','/paste-history-local','/ack-text-clipboard','/ack-image-clipboard',
+  '/copy-file-clipboard','/paste-file-clipboard','/paste-attachment-clipboard','/relay-clipboard','/relay-press','/relay-drag','/cancel-relay','/paste-history-local','/ack-text-clipboard','/ack-image-clipboard',
   '/file-clipboard-setting','/native-text-clipboard-setting','/native-image-clipboard-setting']);
 const mac = process.platform === 'darwin';
 const adapter = process.env.CROSSSCREEN_DESKTOP_ADAPTER || join(root, 'target', mac ? 'macos' : 'windows', mac ? 'MacInput' : 'WinInput.exe');
@@ -273,8 +273,12 @@ function proxy(request, response, target) {
   delete headers.connection;
   if (headers.origin) headers.origin = target.origin;
   const upstream = http.request({ hostname: host, port: target.port, method: request.method, path: request.url, headers }, (result) => {
-    if ((request.method==='GET' || request.url==='/paste-attachment-clipboard') &&
-        request.headers['x-crossscreen-native']==='1' && request.url.includes('clipboard')) {
+    if (request.headers['x-crossscreen-native']==='1' &&
+        (((request.method==='GET' || request.url==='/paste-attachment-clipboard') && request.url.includes('clipboard')) ||
+          ['/native-state-v7','/native-drag','/native-drag-text','/native-finder-paste','/settings',
+            '/events','/native-paste-progress','/cancel-paste'].includes(request.url) ||
+          request.url.startsWith('/native-pet-frame?') ||
+          request.url.startsWith('/native-relay-') || request.url.startsWith('/relay-') || request.url==='/cancel-relay')) {
       if(switchingSpace || stamp!==generation){
         result.resume();
         return response.writeHead(409).end();
@@ -358,7 +362,8 @@ async function handle(request, response) {
   }
   const stamp=request.headers['x-mr-generation'];
   if(request.url==='/trust/recover' && (!stamp || changingNetwork || launching))return response.writeHead(409).end();
-  if (request.url==='/native-paste-check' && !stamp) return response.writeHead(409).end();
+  if (['/native-paste-check','/native-drag-diagnostic','/cancel-paste'].includes(request.url) && !stamp)
+    return response.writeHead(409).end();
   if(stamp && (switchingSpace || stamp!==generation))return response.writeHead(409).end();
   if(request.method==='POST' && (switchingSpace || !index ||
       (index.items.length>1 && (request.headers.origin || clipboardWrites.has(request.url)) && !stamp)))return response.writeHead(409).end();

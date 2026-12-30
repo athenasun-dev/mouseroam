@@ -222,6 +222,7 @@ export function createClipboardHistory({ send, publish, filters, shareFile, acti
       if (changed) update();
     },
     open() { invalidateSelection(); delaySelection('open', Buffer.alloc(0)); },
+    hasSelection() { return selection !== undefined; },
     consume() {
       const next = selection;
       selection = undefined;

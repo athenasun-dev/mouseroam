@@ -5,6 +5,149 @@ import { test } from 'node:test';
 import { openStatusServer } from '../status-server.mjs';
 import { createDiagnostics } from '../diagnostics.mjs';
 
+test('native clipboard hint requires an explicit probe and an empty, complete snapshot',async()=>{
+  const {createClipboardHistory}=await import('../clipboard-history.mjs');
+  const clipboardHistory=createClipboardHistory({send(){},publish(){},savedFiles:()=>null,filters:()=>({history:true,receive:true})});
+  let file,text,image,ready=true;
+  const hub=await openStatusServer({platform:'windows',role:'host',clipboardHistory,
+    readClipboard:()=>({enabled:true,file}),textClipboard:{read:()=>({enabled:false,incoming:text})},
+    readImageClipboard:()=>ready ? {read:()=>({enabled:true,incoming:image})} : undefined});
+  const probe={'X-CrossScreen-Native':'1','X-MR-Check-Clipboard':'1'};
+  async function check(headers=probe) {
+    const reply=await fetch(hub.url+'native-state-v7',{headers});
+    assert.equal(reply.status,200);
+    await reply.text();
+    return reply.headers.get('x-mr-idle-clipboard');
+  }
+  try {
+    assert.equal(await check({'X-MR-Check-Clipboard':'1'}),null);
+    assert.equal(await check({'X-CrossScreen-Native':'1'}),null);
+    assert.equal(await check(),'101');
+    file={}; assert.equal(await check(),null); file=null;
+    text={}; assert.equal(await check(),null); text=null;
+    image={}; assert.equal(await check(),null); image=null;
+    ready=false; assert.equal(await check(),null); ready=true;
+    clipboardHistory.open();
+    assert.equal(await check(),null);
+    assert.equal(await check(),null);
+    assert.equal(clipboardHistory.consume().kind,'open');
+    assert.equal(clipboardHistory.consume(),undefined);
+    assert.equal(await check(),'101');
+  } finally { hub.close(); }
+});
+
+test('empty drag hint is native-only, has no side effects and clears as soon as a drag appears',async()=>{
+  let drag;
+  const hub=await openStatusServer({platform:'windows',role:'host',readDrag:()=>drag});
+  const query=async(headers={})=>(await fetch(hub.url+'native-state-v7',{headers})).headers.get('x-mr-no-drag');
+  const native={'X-CrossScreen-Native':'1'};
+  try {
+    assert.equal(await query(),null);
+    assert.equal(await query(native),'1');
+    drag={name:'synthetic'};
+    assert.equal(await query(native),null);
+    assert.equal(await query(native),null);
+    drag=null;
+    assert.equal(await query(native),'1');
+  } finally { hub.close(); }
+});
+
+test('local motion statistics accept bounded counters only and expire on disconnect',async()=>{
+  const hub=await openStatusServer({platform:'mac',role:'host',diagnostics:createDiagnostics({role:'host',address:'127.0.0.1'})});
+  const read=async()=>(await (await fetch(hub.url+'diagnostics')).json()).motion;
+  const initial=process.env.MOUSEROAM_MOTION_STATS;
+  const message={source:'mac',values:[100,1,51000,142,78,0]};
+  try {
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    process.env.MOUSEROAM_MOTION_STATS='0';
+    hub.recordMotion(message);
+    assert.equal(await read(),undefined);
+    process.env.MOUSEROAM_MOTION_STATS='1';
+    hub.recordMotion({...message,values:['unexpected',0,0,0,0,0]});
+    assert.equal(await read(),undefined);
+    hub.recordMotion(message);
+    assert.deepEqual((await read()).values,message.values);
+    hub.recordPointerLink({type:'pointer:link',transport:'udp',reason:'ready',fallbacks:0,rttMs:10});
+    const state=await (await fetch(hub.url+'diagnostics')).json();
+    assert.deepEqual(state.motion.values,message.values);
+    assert.equal(state.pointerLink.rttMs,10);
+    hub.observe('[desktop-session] {"event":"focus","state":"offline"}');
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    assert.equal(await read(),undefined);
+  } finally {
+    if(initial===undefined) delete process.env.MOUSEROAM_MOTION_STATS;
+    else process.env.MOUSEROAM_MOTION_STATS=initial;
+    hub.close();
+  }
+});
+
+test('pointer link diagnostics expose only active, bounded aggregates',async()=>{
+  const diagnostics=createDiagnostics({role:'guest',address:'127.0.0.1',interfaces:()=>({})});
+  const hub=await openStatusServer({platform:'windows',role:'guest',diagnostics});
+  const read=async()=>(await (await fetch(hub.url+'diagnostics')).json()).pointerLink;
+  const udp={transport:'udp',reason:'ready',fallbacks:1,rttMs:27,jitterMs:0};
+  const link=changes=>hub.recordPointerLink({type:'pointer:link',...udp,...changes});
+  try {
+    link();
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    for (const invalid of [{type:'other'},{transport:'unknown'},{reason:'private-fixture'},
+                           {fallbacks:0.5},{fallbacks:-1},{fallbacks:2**32},{fallbacks:'1'}]) link(invalid);
+    assert.equal(await read(),undefined);
+    link({path:'private-fixture',text:'private-fixture',at:42});
+    assert.deepEqual(await read(),udp);
+    const checked=await (await fetch(hub.url+'diagnostics/check',{method:'POST',headers:{'X-CrossScreen-Diagnostics':'1'}})).json();
+    assert.deepEqual(checked.pointerLink,udp);
+    assert.doesNotMatch(JSON.stringify(checked),/private-fixture/);
+    assert.equal((await (await fetch(hub.url+'snapshot')).json()).pointerLink,undefined);
+    link({rttMs:-1,jitterMs:'private-fixture'});
+    assert.deepEqual(await read(),{transport:'udp',reason:'ready',fallbacks:1});
+    link({transport:'off'});
+    assert.equal(await read(),undefined);
+  } finally { hub.close(); }
+});
+
+test('pointer link expiry, fallback, reconnect and group mode never reuse a previous UDP measurement',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const diagnostics=createDiagnostics({role:'host',address:'127.0.0.1',interfaces:()=>({})});
+  const hub=await openStatusServer({platform:'mac',role:'host',diagnostics});
+  const read=async()=>(await (await fetch(hub.url+'diagnostics')).json()).pointerLink;
+  const link=(transport,reason)=>hub.recordPointerLink({type:'pointer:link',transport,reason,fallbacks:2,rttMs:7,jitterMs:4});
+  const online=()=>hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+  try {
+    online();
+    link('probing','probing');
+    assert.deepEqual(await read(),{transport:'probing',reason:'probing',fallbacks:2});
+    t.mock.timers.tick(8000);
+    assert.equal(await read(),undefined);
+    link('udp','ready');
+    t.mock.timers.tick(6000);
+    link('udp','ready');
+    t.mock.timers.tick(2000);
+    assert.equal((await read()).rttMs,7);
+    t.mock.timers.tick(6000);
+    assert.equal(await read(),undefined);
+    for (const reason of ['blocked','timeout','legacy','disabled','degraded']) {
+      link('udp','ready');
+      link('tcp',reason);
+      t.mock.timers.tick(60000);
+      assert.deepEqual(await read(),{transport:'tcp',reason,fallbacks:2});
+    }
+    hub.observe('[desktop-session] {"event":"focus","state":"offline"}');
+    link('udp','ready');
+    online();
+    assert.equal(await read(),undefined);
+    link('udp','ready');
+    hub.publishGroup({self:'hub',owner:'hub',focus:'hub',devices:[]});
+    link('udp','ready');
+    assert.equal(await read(),undefined);
+    hub.publishGroup(null);
+    assert.equal(await read(),undefined);
+    link('tcp','legacy');
+    hub.publishTrust({phase:'revoked'});
+    assert.equal(await read(),undefined);
+  } finally { hub.close(); }
+});
+
 async function subscribe(hub, native = false) {
   const response = await fetch(hub.url+'events',{headers:native ? {'X-CrossScreen-Native':'1'} : {}});
   assert.ok(response.ok);
@@ -23,6 +166,60 @@ async function subscribe(hub, native = false) {
   }
   return { next, cancel: () => input.cancel() };
 }
+
+test('only live incoming direct pastes offer native cancellation, including while focus is pinned',async()=>{
+  for (const platform of ['mac','windows']) {
+    const calls=[];
+    const hub=await openStatusServer({platform,role:'guest',fileCommand:(route,data)=>calls.push([route,data])});
+    const headers={'X-CrossScreen-Native':'1','Content-Type':'application/json'};
+    const get=path=>fetch(hub.url+path,{headers});
+    const cancel=async (id,h=headers)=>(await fetch(hub.url+'cancel-paste',{method:'POST',headers:h,body:JSON.stringify({id})})).status;
+    const task={id:'a'.repeat(32),state:'receiving',direction:'incoming',directPaste:true,
+      total:10*2**30,bytes:3*2**30,name:'合成 样本.bin',fileCount:2};
+    try {
+      hub.observe('[desktop-session] {"event":"focus","state":"local","locked":true}');
+      hub.publishTransfer({...task,id:'b'.repeat(32),direction:'outgoing'});
+      hub.publishTransfer({...task,id:'c'.repeat(32),directPaste:false});
+      assert.equal((await get('native-state-v7')).headers.get('x-mr-paste'),null);
+      hub.publishTransfer(task);
+      assert.equal((await fetch(hub.url+'native-paste-progress')).status,403);
+      assert.equal((await get('native-state-v7')).headers.get('x-mr-paste'),'1');
+      assert.equal(await (await get('native-paste-progress')).text(),
+        [task.id,task.bytes,task.total,0,2,task.name].join(' ')+'\n');
+      if(platform==='mac') {
+        const events=await subscribe(hub,true);
+        try { assert.equal((await events.next()).pasteTasks[0].id,task.id); }
+        finally { await events.cancel(); }
+      }
+      assert.equal(await cancel(task.id,{'Content-Type':'application/json'}),403);
+      for(const id of ['b','c','d']) assert.equal(await cancel(id.repeat(32)),409);
+      assert.equal(await cancel(task.id),202);
+      hub.publishTransfer({...task,directPaste:false});
+      assert.equal(await cancel(task.id),409);
+      hub.publishTransfer({...task,state:'completed'});
+      assert.equal(await cancel(task.id),409);
+      assert.deepEqual(calls,[['/cancel-file',{id:task.id}]]);
+    } finally {hub.close();}
+  }
+});
+
+test('failed copies never trigger the empty clipboard fast path and native clients see one error identity',async()=>{
+  const failure={reason:'limit',id:'4'.repeat(32)};
+  const hub=await openStatusServer({role:'host',platform:'windows',
+    clipboardHistory:{hasSelection:()=>false},readClipboard:()=>({enabled:true,file:null,failure}),
+    textClipboard:{read:()=>({enabled:true})},readImageClipboard:()=>({read:()=>({enabled:true})}),
+    fileCommand:(_,data)=>{throw Object.assign(new Error(),data);}});
+  const headers={'X-CrossScreen-Native':'1','X-MR-Check-Clipboard':'1','Content-Type':'application/json'};
+  const get=path=>fetch(hub.url+path,{headers});
+  try {
+    assert.equal((await get('native-state-v7')).headers.get('x-mr-idle-clipboard'),null);
+    assert.equal(await (await get('native-file-clipboard-text')).text(),'1\n!limit '+failure.id);
+    assert.deepEqual(await (await get('native-finder-paste')).json(),{id:failure.id,enabled:true,blocked:false,failure:'limit'});
+    for(const [route,reason,code] of [['copy','source',422],['copy','limit',413],['paste','full',507],['paste','cancelled',204]]) {
+      assert.equal((await fetch(hub.url+route+'-file-clipboard',{method:'POST',headers,body:JSON.stringify({reason})})).status,code);
+    }
+  } finally {hub.close();}
+});
 
 test('permission changes refresh the local view without requiring focus or transfer activity',async () => {
   const diagnostics=createDiagnostics({role:'guest',address:'127.0.0.1'});
@@ -394,6 +591,67 @@ test('handoff diagnostics retain only known reason codes', async () => {
   } finally { hub.close(); }
 });
 
+test('only the current workspace retains up to ten distinct handoff attempts, including bubble results',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,11,30)});
+  const open = () => openStatusServer({platform:'windows',role:'guest',
+    diagnostics:createDiagnostics({role:'guest',address:'192.0.2.1',interfaces:()=>({})})});
+  const hub=await open(), other=await open();
+  const read=async (which=hub,path='diagnostics')=>(await (await fetch(which.url+path)).json());
+  try {
+    assert.equal((await read()).handoffHistory,undefined);
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    const codes=['source-timeout','peer-return','takeover-guard','control-sending','handoff-pending',
+      'local-paused','peer-paused','control-locked','peer-offline','peer-return','peer-return'];
+    for (const code of codes) hub.observe('[handoff-check] '+code);
+    hub.observe('[handoff-check] local-input-held elevated');
+    const current = await read(hub,'snapshot');
+    assert.equal(current.handoffHistory,undefined);
+    assert.equal(current.handoffCheck.elevated,true);
+    assert.equal(current.inputHeld,true);
+    const receipt = await fetch(hub.url+'native-input-hint',{method:'POST',
+      headers:{'Content-Type':'application/json','X-CrossScreen-Native':'1'},
+      body:JSON.stringify({at:current.handoffCheck.at,hint:'pet'})});
+    assert.equal(receipt.status,202);
+    hub.observe('[handoff-check] input-resumed');
+    hub.observe('[handoff-check] local-paused private-fixture');
+    hub.observe('[handoff-check] private-fixture');
+    const history=(await read()).handoffHistory;
+    assert.deepEqual(history.map(x=>x.reason),['local-input-held',...codes.slice(-9).reverse()]);
+    assert.equal(history[0].hint,'pet');
+    assert.equal(new Set(history.map(x=>x.at)).size,10);
+    hub.observe('[desktop-session] {"event":"focus","state":"offline"}');
+    assert.deepEqual((await read()).handoffHistory,history);
+    assert.equal((await read(other)).handoffHistory,undefined);
+  } finally { hub.close(); other.close(); }
+});
+
+test('last fallback details are allowlisted and belong only to the live transport',async()=>{
+  const diagnostics=createDiagnostics({role:'guest',address:'192.0.2.1',interfaces:()=>({})});
+  const hub=await openStatusServer({platform:'mac',role:'guest',diagnostics});
+  const read=async()=>(await (await fetch(hub.url+'diagnostics')).json()).pointerLink;
+  const link=(lastFallback,fallbacks=1)=>hub.recordPointerLink({type:'pointer:link',transport:'udp',
+    reason:'ready',fallbacks,lastFallback});
+  const at=Date.now()-1234;
+  try {
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    for (const reason of ['timeout','no-reply','no-probe','blocked']) {
+      link({at,reason,detail:'private-fixture'});
+      assert.deepEqual((await read()).lastFallback,{at,reason});
+    }
+    for (const last of [{at,reason:'private-fixture'},{at:-1,reason:'timeout'},
+      {at:Number.MAX_SAFE_INTEGER,reason:'timeout'}, {at:'private-fixture',reason:'blocked'}]) {
+      link(last);
+      assert.equal((await read()).lastFallback,undefined);
+    }
+    link({at,reason:'timeout'},0);
+    assert.equal((await read()).lastFallback,undefined);
+    link({at,reason:'timeout'});
+    hub.observe('[desktop-session] {"event":"focus","state":"offline"}');
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    assert.equal(await read(),undefined);
+  } finally {hub.close();}
+});
+
 test('Windows input bubble receipts are scoped to a live attempt and never replace the handoff cause', async t => {
   const hub = await openStatusServer({ platform:'windows', role:'host', edge:'left' });
   let now=500;
@@ -679,4 +937,51 @@ test('Mac drag edge receives small initial and live events despite large histori
     assert.equal((await read()).focus,'peer');
     assert.ok((await (await fetch(new URL('/snapshot',hub.url))).json()).clipboardHistory.length);
   } finally { stop.abort(); hub.close(); }
+});
+
+for (const platform of ['mac','windows']) test(platform+' reports display state and short-lived lock hints independently',async t=>{
+  const hub=await openStatusServer({platform,role:'host',edge:'left'});
+  const snap=async()=> (await fetch(hub.url+'snapshot')).json();
+  const poll=async()=> (await fetch(hub.url+'native-state-v7')).text();
+  let now=10;
+  t.mock.method(performance,'now',()=>now);
+  try {
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    for (const reason of ['requested','failed','unconfirmed','lit']) {
+      hub.observe('[display-check] '+reason);
+      hub.observe('[display-check] unexpected private detail');
+      assert.equal((await snap()).displayCheck.reason,reason);
+    }
+    hub.observe('[handoff-check] desktop-locked');
+    assert.match(await poll(),/ none 0\n$/);
+    hub.observe('[handoff-check] peer-locked');
+    const {handoffCheck:entry}=await snap();
+    assert.equal(entry.hint,'unconfirmed');
+    assert.ok((await poll()).endsWith('peer-locked '+entry.at+'\n'));
+    if(platform==='mac'){
+      const stream=await fetch(hub.url+'events',{headers:{'X-CrossScreen-Native':'1'}});
+      const reader=stream.body.getReader();
+      const message=JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6));
+      assert.equal(message.inputNoticeAt,entry.at);
+      assert.equal(message.inputNotice,'peer-locked');
+      assert.equal(message.attachmentNotice,undefined);
+      await reader.cancel();
+    }
+    const post=async at=>(await fetch(hub.url+'native-input-hint',{
+      method:'POST',headers:{'Content-Type':'application/json','X-CrossScreen-Native':'1'},
+      body:JSON.stringify({at,hint:'pointer'})
+    })).status;
+    assert.equal(await post(entry.at),202);
+    assert.equal((await snap()).handoffCheck.hint,'pointer');
+    now+=3600;
+    assert.match(await poll(),/ none 0\n$/);
+    hub.observe('[handoff-check] peer-dark');
+    assert.match(await poll(),/ peer-dark \d+\n$/);
+    assert.equal(await post(entry.at),409);
+    hub.observe('[desktop-session] {"event":"focus","state":"remote"}');
+    assert.match(await poll(),/ none 0\n$/);
+    hub.observe('[desktop-session] {"event":"focus","state":"local"}');
+    assert.match(await poll(),/ none 0\n$/);
+    assert.equal((await snap()).handoffCheck.reason,'peer-dark');
+  } finally { await hub.close(); }
 });

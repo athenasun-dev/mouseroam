@@ -4,10 +4,101 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { crc32, inflateSync } from 'node:zlib';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { transferAppearance } from '../pet-state.mjs';
+import { createPetState, transferAppearance } from '../pet-state.mjs';
 import { openPreferences } from '../preferences.mjs';
 import { openStatusServer } from '../status-server.mjs';
+
+test('consecutive pet frames are independently decodable within the native byte limit',async()=>{
+  const pet=createPetState();
+  pet.update({connection:'online',focus:'local'});
+  try {
+    for (let i=0; i<40; i++) {
+      const frame=await pet.render(true,[i/40,0],false,'black',Date.now()+i*40);
+      assert.ok(frame.length < 256*1024);
+      const payload=[];
+      let at=8;
+      while (at<frame.length) {
+        const size=frame.readUInt32BE(at);
+        const end=at+8+size;
+        assert.equal(frame.readUInt32BE(end),crc32(frame.subarray(at+4,end)));
+        if (frame.toString('ascii',at+4,at+8)==='IDAT') payload.push(frame.subarray(at+8,end));
+        at=end+4;
+      }
+      assert.equal(at,frame.length);
+      assert.equal(inflateSync(Buffer.concat(payload)).length,240*(1+260*4));
+    }
+  } finally {pet.close();}
+});
+
+test('frame settings share only immutable visual fields until the next successful write',async()=>{
+  const path=join(await mkdtemp(join(tmpdir(),'mroam-pet-')),'settings.json');
+  const prefs=await openPreferences({path,defaults:{petVisible:true,petScale:100,unrelated:1},apply(){}});
+  const initial=prefs.readPet();
+  assert.ok(Object.isFrozen(initial));
+  assert.equal(initial.unrelated,undefined);
+  assert.equal(prefs.readPet(),initial);
+  await assert.rejects(prefs.set('petScale',113));
+  assert.equal(prefs.readPet(),initial);
+  await prefs.set('petVisible',false);
+  assert.equal(prefs.readPet().petVisible,false);
+  assert.equal(initial.petVisible,true);
+});
+
+test('switching off cancels pending frames and a retired worker cannot disable its replacement',async t=>{
+  const pet=createPetState();
+  const show=petVisible=>pet.update({connection:'online',focus:'local',petVisible});
+  const draw=()=>pet.render(true,[0,0]);
+  try {
+    show(true);
+    assert.ok(await draw());
+    t.mock.timers.enable({apis:['setTimeout']});
+    const late=draw();
+    show(false);
+    assert.equal(await late,null);
+    assert.equal(draw(),null);
+    t.mock.timers.tick(29000);
+    show(true);
+    t.mock.timers.tick(2000);
+    assert.ok(await draw());
+    show(false);
+    t.mock.timers.tick(30001);
+    show(true);
+    const png=await draw();
+    const image=await loadImage(png);
+    assert.deepEqual([image.width,image.height],[260,240]);
+    assert.ok(await draw());
+  } finally {pet.close();}
+});
+
+test('resting sprite wakes on input, focus, lift and incoming transfer without waiting for a timer',async()=>{
+  const pet=createPetState();
+  const local={connection:'online',focus:'local'};
+  const now=Date.now();
+  pet.update(local,now-1000);
+  try {
+    await pet.render(true,undefined,false,'black',now);
+    const input=pet.rest(undefined,false,now);
+    assert.ok(input);
+    pet.input('button 0 1');
+    assert.equal(await Promise.race([input,Promise.resolve('late')]),undefined);
+    assert.equal(pet.rest(undefined,false,now),undefined);
+    await pet.render(true,undefined,false,'black',now+500);
+    const focus=pet.rest(undefined,false,now+1000);
+    assert.ok(focus);
+    pet.update({...local,focus:'peer'},now+1000);
+    assert.equal(await Promise.race([focus,Promise.resolve('late')]),undefined);
+    pet.update(local,now+1001);
+    await pet.render(true,undefined,false,'black',now+1500);
+    assert.equal(pet.rest(undefined,true,now+1800),undefined);
+    await pet.render(true,undefined,false,'black',now+2000);
+    const transfer=pet.rest(undefined,false,now+2500);
+    assert.ok(transfer);
+    pet.update({...local,transfer:{direction:'incoming',state:'receiving',id:'a',bytes:1,total:10}},now+2500);
+    assert.equal(await Promise.race([transfer,Promise.resolve('late')]),undefined);
+  } finally { pet.close(); }
+});
 
 test('receiving only, recovery keeps bytes, and completion requires a confirmed job', () => {
   const incoming = {direction:'incoming',state:'receiving',total:100,bytes:53};

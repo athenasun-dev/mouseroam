@@ -7,7 +7,7 @@ mkdir -p target/windows
 node native/cursor-locator.mjs windows
 if [ "$(uname -s)" = Darwin ]; then sh desktop-icon.sh; fi
 "${ZIG_BIN:-zig}" c++ -target x86_64-windows-gnu -std=c++20 -O2 -s -municode -Wl,--subsystem,windows \
-  native/windows/Pet.cpp target/icon/MouseRoamPet.res -o target/windows/MouseRoamPet.exe -lgdiplus -lwinhttp -lshell32 -lshlwapi -luser32 -lgdi32 -lole32 -loleaut32 -luuid
+  native/windows/Pet.cpp target/icon/MouseRoamPet.res -o target/windows/MouseRoamPet.exe -lgdiplus -lwinhttp -lshell32 -lshlwapi -luser32 -lgdi32 -lole32 -loleaut32 -luuid -ladvapi32
 "${ZIG_BIN:-zig}" c++ -target x86_64-windows-gnu -std=c++20 -O2 -s \
   ../../prototypes/dual-device-native/windows/Input.cpp target/icon/WinInput.res -o target/windows/WinInput.exe -lwtsapi32 -luser32 -lgdi32 -lgdiplus -lshcore -ladvapi32
 

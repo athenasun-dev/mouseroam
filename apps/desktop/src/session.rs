@@ -51,6 +51,9 @@ impl Focus {
             (Peer, msg, Local) if offer(msg) => Accepting(now + HANDOFF_TIMEOUT),
             (Peer, "accepted", Offering(deadline)) if now < deadline => Remote,
             (Device, "accepted", Accepting(deadline)) if now < deadline => Receiving,
+            // A display refusal belongs only to a live, unconfirmed offer.
+            (Peer, "return locked" | "return dark", Offering(deadline))
+            | (Device, "return locked" | "return dark", Accepting(deadline)) if now < deadline => Local,
             (Device, "leave", Offering(_) | Remote) | (Peer, "leave", Accepting(_) | Receiving) => {
                 Local
             }
@@ -283,6 +286,26 @@ fn input(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_rejection_only_ends_a_live_offer() {
+        let now = Instant::now();
+        for line in ["return locked", "return dark"] {
+            let mut target = Focus::Local;
+            let mut source = Focus::Local;
+            assert!(!source.handle(Side::Peer, line, now));
+            assert!(target.handle(Side::Peer, "offer left 100", now));
+            assert!(source.handle(Side::Device, "offer left 100", now));
+            assert!(!target.handle(Side::Peer, line, now));
+            assert!(!source.handle(Side::Peer, line, now + HANDOFF_TIMEOUT));
+            assert!(!source.handle(Side::Peer, "return locked extra", now));
+            assert!(target.handle(Side::Device, line, now));
+            assert!(source.handle(Side::Peer, line, now));
+            assert!(source.handle(Side::Device, "offer left 200", now));
+            assert!(source.handle(Side::Peer, "accepted", now));
+            assert!(!source.handle(Side::Peer, line, now));
+        }
+    }
 
     #[test]
     fn declined_offer_allows_immediate_retry() {

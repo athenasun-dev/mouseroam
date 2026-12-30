@@ -61,6 +61,8 @@ struct FileTransfer: Decodable, Equatable {
         case "busy": return mrText("已有文件在传输。")
         case "receive-disabled": return mrText("对侧未开启文件接收。")
         case "destination": return mrText("接收目录不可写。")
+        case "limit": return mrText("文件数量或大小超限")
+        case "space", "full": return mrText("收件磁盘空间不足")
         case "source": return mrText("无法读取这个文件。")
         default: return mrText("文件未确认送达。请检查连接后重试。")
         }
@@ -68,14 +70,65 @@ struct FileTransfer: Decodable, Equatable {
 }
 
 enum AttachmentNotice: String {
-    case preparing, ready, failed
+    case preparing, ready, failed, limit, source, space
+    case attachmentLimit = "attachment-limit"
+    case peerLocked = "peer-locked", peerDark = "peer-dark"
+
+    var isDisplay: Bool { self == .peerLocked || self == .peerDark }
 
     func text(besidePet: Bool) -> String {
         switch self {
+        case .limit: return mrText("文件数量或大小超限")
+        case .source: return mrText("文件不可用，请重新复制")
+        case .space: return mrText("收件磁盘空间不足")
+        case .attachmentLimit: return mrText("附件最多 16 项，共 1 GiB")
         case .preparing: return besidePet ? mrText("正在搬运…") : mrText("正在准备…")
         case .ready: return besidePet ? mrText("搬好啦，再按 {0}", "⌘V") : mrText("再按 {0}", "⌘V")
         case .failed: return besidePet ? mrText("没搬成功，再复制一次吧。") : mrText("请重新复制")
+        case .peerLocked: return besidePet ? mrText("那边锁屏啦，解锁后再过去吧。") : mrText("对方电脑已锁屏，请先解锁")
+        case .peerDark: return besidePet ? mrText("那边还没亮，再推一次吧。") : mrText("对方屏幕未亮，请稍后再推一次")
         }
+    }
+}
+
+struct PasteTask: Decodable, Equatable {
+    let id: String
+    let bytes: Int64
+    let total: Int64
+    let bytesPerSecond: Int64
+    let fileCount: Int
+    let name: String
+
+    var valid: Bool {
+        id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && bytes >= 0 && total >= 0 && bytesPerSecond >= 0 && fileCount >= 0
+    }
+
+    var title: String {
+        let label = name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+        let display = label.components(separatedBy: .controlCharacters).joined(separator: " ")
+        let count = mrText("{0} 项", fileCount)
+        if display.isEmpty { return fileCount > 0 ? count : mrText("正在粘贴…") }
+        return fileCount > 1 ? display + " · " + count : display
+    }
+
+    var progress: String {
+        guard total > 0 else { return mrText("正在粘贴…") }
+        return "\(Int(min(1, Double(bytes) / Double(total)) * 100))%"
+    }
+
+    var details: String {
+        func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+        var parts = [progress]
+        if total > 0 { parts.append(size(total)) }
+        else if bytes > 0 { parts.append(size(bytes)) }
+        if bytesPerSecond > 0 {
+            parts.append(size(bytesPerSecond) + "/s")
+            if total > bytes {
+                parts.append("≈ " + mrText("剩余 {0} 秒", 1 + (total - bytes - 1) / bytesPerSecond))
+            }
+        }
+        return parts.joined(separator: "  ·  ")
     }
 }
 
@@ -105,6 +158,9 @@ struct DesktopStatus: Decodable, Equatable {
     var attachmentNotice: String? = nil
     var attachmentNoticeAt: Int64? = nil
     var attachmentRevision: Int? = nil
+    var inputNotice: String? = nil
+    var inputNoticeAt: Int64? = nil
+    var pasteTasks: [PasteTask]? = nil
 
     var showsPet: Bool {
         connection == .online && focus == .local
@@ -152,7 +208,7 @@ final class StatusFeed {
         session = URLSession(configuration: config)
     }
 
-    func start(receive: @escaping (DesktopStatus) -> Void) {
+    func start(receive: @escaping (DesktopStatus, String?) -> Void) {
         guard task == nil else { return }
         let url = self.url
         let session = self.session
@@ -167,18 +223,19 @@ final class StatusFeed {
                           http.mimeType == "text/event-stream" else {
                         throw URLError(.badServerResponse)
                     }
+                    let generation = http.value(forHTTPHeaderField: "X-MR-Generation")
                     for try await line in bytes.lines {
                         guard !Task.isCancelled else { return }
-                        guard line.hasPrefix("data: "), line.utf8.count <= 2048 else { continue }
+                        guard line.hasPrefix("data: "), line.utf8.count <= 16 * 1024 else { continue }
                         let status = try decoder.decode(DesktopStatus.self, from: Data(line.dropFirst(6).utf8))
                         delay = 1
-                        receive(status)
+                        receive(status, generation)
                     }
                 } catch {
                     if Task.isCancelled { return }
                 }
                 guard !Task.isCancelled else { return }
-                receive(.offline)
+                receive(.offline, nil)
                 try? await Task.sleep(for: .seconds(delay))
                 delay = min(5, delay * 2)
             }

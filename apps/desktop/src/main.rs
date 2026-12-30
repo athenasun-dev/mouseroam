@@ -155,6 +155,21 @@ fn locator_replay_accepts_only_local_styles() {
     assert_eq!(replay.settings["cursor-locator"], "cursor-locator 1 ring");
 }
 
+fn is_lock_preference(line: &str) -> bool {
+    matches!(line, "mac-lock-control 0" | "mac-lock-control 1")
+}
+
+#[test]
+fn lock_preference_is_strict_and_a_restart_never_replays_input() {
+    let mut replay = Replay::default();
+    for line in ["mac-lock-control 1", "mac-lock-control 0", "mac-lock-control 1 extra",
+                 "mac-lock-control -1", "offer left 3000", "key 4 1", "accepted"] {
+        replay.remember(line);
+    }
+    assert_eq!(replay.settings.len(), 1);
+    assert_eq!(replay.settings["mac-lock-control"], "mac-lock-control 0");
+}
+
 #[derive(Default)]
 struct Replay {
     edge: Option<String>,
@@ -165,7 +180,7 @@ impl Replay {
     fn remember(&mut self, line: &str) {
         if let Some((setting, _)) = line.split_once(' ') {
             if matches!(setting, "history-key" | "jump-keys" | "edge-policy" | "group-mode" | "group-sides")
-                || is_cursor_locator(line)
+                || is_cursor_locator(line) || is_lock_preference(line)
             {
                 self.settings.insert(setting.to_owned(), line.to_owned());
             }
@@ -300,6 +315,10 @@ fn run_session(
                 }
             }
             Message::Line(from, line) => {
+                // Private adapter hint. Validate as a normal acceptance, but tell
+                // the local relay to withhold the optional motion capability.
+                let restricted = from == Side::Device && line == "accepted-locked";
+                let line = if restricted { "accepted".to_owned() } else { line };
                 if recovery.is_some() && line.starts_with("offer ") {
                     if from == Side::Peer { write_line(transport, "return")?; }
                     else { write_line(adapter, "return")?; }
@@ -318,7 +337,7 @@ fn run_session(
                 }
                 if from == Side::Peer
                     && (line.starts_with("history-key ") || line.starts_with("jump-keys ") || line.starts_with("history-paste ")
-                        || is_cursor_locator(&line))
+                        || is_cursor_locator(&line) || is_lock_preference(&line))
                 {
                     write_line(adapter, &line)?;
                     continue;
@@ -514,6 +533,7 @@ fn run_session(
                 {
                     drag.observe(from, &line, focus);
                     match from {
+                        Side::Device if restricted => write_line(transport, "accepted-locked")?,
                         Side::Device => write_line(transport, &line)?,
                         Side::Peer => write_line(adapter, &line)?,
                     }

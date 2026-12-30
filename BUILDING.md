@@ -1,6 +1,6 @@
 # Build MouseRoam from source
 
-This guide covers `2.1.0-rc.7` on an Apple Silicon Mac. It builds macOS arm64 and cross-compiles Windows x64. The packaging scripts use macOS tools, including `sips`, `iconutil`, `ditto`, `plutil` and `codesign`. A Windows-only build has not been verified.
+This guide covers development source `2.2.0-dev.11` on an Apple Silicon Mac. It builds macOS arm64 and cross-compiles Windows x64. The packaging scripts use macOS tools, including `sips`, `iconutil`, `ditto`, `plutil` and `codesign`. A Windows-only build has not been verified.
 
 **Scope.** The source candidate uses a generic dual-screen icon and unbranded device artwork. Build in a clean directory outside the working installation. No installers are supplied. A successful build does not verify permissions, real network use or distribution signing.
 
@@ -8,7 +8,7 @@ This guide covers `2.1.0-rc.7` on an Apple Silicon Mac. It builds macOS arm64 an
 
 Use a fresh checkout with no `target` or `node_modules` directory. Keep `apps/desktop` and `prototypes/dual-device-native` at their original relative locations. The latter supplies `relay/peer.mjs`, `macos/{Input,FinderPaste,EdgeGeometry}.swift`, `windows/Input.cpp` and `windows/EdgeGeometry.hpp`.
 
-The source ZIP was extracted into an empty directory on an Apple silicon Mac. The following toolchain built both targets using the supplied artwork. The standalone ZIP checks passed locally. The optional installer steps remain unverified for this candidate.
+Use the tool versions below for a local build. The File relay sources include `apps/desktop/file-relay.mjs`, `native/macos/FileRelay.swift` and `native/windows/FileRelay.hpp` under the desktop project. Both input adapters still build from the shared sources listed above. The Windows pet links the system Advapi32 library for process integrity checks. Keep the shared Windows geometry header in place. The optional installer steps require separate tests.
 
 - Apple developer tools with Swift 6.4.2, a macOS SDK, Python 3 and Bash.
 - Standalone Node.js 24.23.0 for arm64 and pnpm 11.25.0. The project declares Node.js 22.12 or newer. The ZIP verifier pins the bundled runtime separately.
@@ -61,6 +61,8 @@ If the canvas check reports `ERR_DLOPEN_FAILED` with a code signature error unde
 
 ## 3. Compile and test
 
+The Mac window uses the system LocalAuthentication framework to confirm an optional locked-session setting. Windows display and lock-state checks use system APIs. Keep the native files and both input adapters at their documented paths. No signing service credentials are needed. Leave `MOUSEROAM_TEST_LARGE_FILES` unset for the normal suite. The optional test writes 13 GiB of synthetic data and requires a separate capacity and cleanup plan.
+
 The native builds generate icons from the bundled Swift drawing when private artwork is absent. `MOUSEROAM_ICON=fallback` selects the drawing explicitly. This also selects the generic cursor art. Keep the variable set through packaging and verification. The adapters expect all ten generated cursor files on each platform, even when the artwork is shared. The Windows build skips its main window when `WEBVIEW2_SDK` is missing, so check for the executable after building.
 
 ```bash
@@ -83,13 +85,28 @@ test -s ui/hardware.png
 test -x target/macos/MouseRoam
 ```
 
-Run the logic and packaging tests without starting the application.
+Run the logic and packaging tests without starting the application. The File relay tests cover queueing, temporary copies, matching a release to the active drag and clearing the local diagnostic. Cross-compilation cannot verify whether a chat app on another computer accepts a drop. Check that separately with a non-sensitive sample and stop at the attachment preview.
 
 ```bash
 node --test tests/*.test.mjs
 ```
 
+On the Mac, these optional checks use a separate pasteboard, synthetic targets and loopback traffic. Run them in an isolated test copy. The C++ tests exercise portable gesture and repeat-paste rules. Verify the actual Windows desktop separately.
+
+```bash
+node --test tests/diagnostic-copy.test.mjs tests/mesh-motion.test.mjs tests/mesh-motion-relay.test.mjs
+node --test tests/file-retry.test.mjs tests/file-channel.test.mjs
+node tests/finder-paste-macos-smoke.mjs
+xcrun clang++ -std=c++20 -fsanitize=address,undefined tests/attachment-windows.cpp -o "$scratch/attachment-windows-test"
+"$scratch/attachment-windows-test"
+node tests/file-relay-macos-smoke.mjs
+xcrun clang++ -std=c++20 -fsanitize=address,undefined tests/file-relay-windows.cpp -o "$scratch/relay-windows-test"
+"$scratch/relay-windows-test"
+```
+
 ## 4. Package and verify
+
+Keep the same source checkout and generated native files for both archives. The runtime list includes `mesh-motion.mjs`. The motion tests exercise loopback and synthetic links. Test actual pointer behavior, clipboard destinations and the system installation prompts separately on trusted devices.
 
 Command-line test bundles require Node on the receiving machine. Each command prints the path to a new ZIP under `target/field-test.*` and writes an adjacent SHA-256 file. The Node VM modules warning comes from static import analysis.
 

@@ -8,16 +8,121 @@ import { setTimeout as delay } from 'node:timers/promises';
 import tls from 'node:tls';
 import { sealAttachment } from './attachment-cache.mjs';
 import { publishCommittedFolder } from './folder-transfer.mjs';
-import { createIncomingStage, publishCommittedFile, receiveBytesNeeded, receiveCommittedFile,
+import { capacityIntervalBytes, createIncomingStage, publishCommittedFile, receiveBytesNeeded, receiveCommittedFile,
   requireReceiveCapacity, validateFileDescriptor, validateFileOffer } from './file-receipt.mjs';
 
 const settings = { minVersion: 'TLSv1.2', allowHalfOpen: true };
 const servername = 'cross-screen-prototype';
 const blockSize = 256 * 1024;
 const digestSize = 32;
+// Only resumable transfers negotiate flow control. An old peer omits ALPN
+// and sees the original stream, including the original final receipt.
+const flowProtocol = 'mouseroam-file-flow/1';
+const flowSettings = { ...settings, ALPNProtocols: [flowProtocol] };
+const sliceSize = 16 * 1024;
+const credit = Buffer.from([1]);
+let interactiveUntil = 0;
+export function notePointerMotion() {
+  interactiveUntil = performance.now() + 900;
+}
+
+// A credit acknowledges bytes read, never a verified block or a durable save.
+// Adjust once per window. Time includes both directions and receiver scheduling.
+export function fileWindow(interactive = () => performance.now() < interactiveUntil, now = () => performance.now()) {
+  let moving = interactive();
+  // A new stream does not yet know the bottleneck or whether motion is about
+  // to start. Keep the first half-second on the interactive budget even when idle.
+  const warmUntil = now() + 500;
+  let limit = 2;
+  let remaining = limit;
+  let minimum = Infinity, stalled = 0;
+  return {
+    limit() {
+      const active = interactive();
+      if (active && !moving) {
+        limit = Math.min(limit, 2);
+        remaining = limit;
+      }
+      moving = active;
+      return limit;
+    },
+    acknowledge(count, elapsed) {
+      minimum = Math.min(minimum, elapsed, 120);
+      remaining -= count;
+      if (remaining > 0) return;
+      // A slow round trip alone does not mean a queue. Leave room for
+      // bytes in flight, then bound excess delay above the observed floor.
+      const responsive = moving || now() < warmUntil;
+      const floor = responsive ? 1 : 2;
+      const target = minimum + (responsive ? 11 : 44);
+      if (elapsed > target + (responsive ? 6 : 20)) {
+        if (limit === floor && ++stalled >= 4) {
+          minimum = Math.min(120,elapsed);
+          stalled = 0;
+        }
+        // Trim gently near the target on a high-latency path. Halving on
+        // every small overshoot can leave the link idle for most of a trip.
+        const trim = minimum > 20 && elapsed < target + minimum ? Math.ceil(limit / 8) : Math.ceil(limit / 2);
+        limit = Math.max(floor, limit - trim);
+      } else if (elapsed < target) limit = Math.min(responsive ? 32 : 96, limit + Math.ceil(limit / 4));
+      if (limit > floor || elapsed <= target) stalled = 0;
+      remaining = limit;
+    },
+  };
+}
+
+function sliceLength(bytes) {
+  return bytes <= sliceSize + digestSize ? bytes : sliceSize;
+}
+
+function flowWriter(socket, input, signal, onNextBlock) {
+  const window = fileWindow();
+  const pending = [];
+  let credits = 0;
+  async function acknowledge() {
+    signal.throwIfAborted();
+    const { value, done } = await input.next();
+    if (done) throw new FileConnectionError('File channel closed before flow feedback');
+    if (!value.length || value.length > pending.length || value.some(byte => byte !== 1)) {
+      throw new Error('Invalid file flow feedback');
+    }
+    window.acknowledge(value.length, performance.now() - pending[0]);
+    pending.splice(0, value.length);
+    // The digest shares the last slice. receiveBlocks cannot read a slice
+    // of the next block until it has checked and written the previous one.
+    // Use that fact for liveness only, never to select a resume offset.
+    if (onNextBlock) {
+      credits += value.length;
+      while (credits > blockSize / sliceSize) {
+        credits -= blockSize / sliceSize;
+        onNextBlock();
+      }
+    }
+  }
+  return {
+    async write(frame) {
+      for (let start = 0; start < frame.length;) {
+        while (pending.length >= window.limit()) await acknowledge();
+        signal.throwIfAborted();
+        const end = start + sliceLength(frame.length - start);
+        pending.push(performance.now());
+        await writeTo(socket, frame.subarray(start, end));
+        start = end;
+      }
+    },
+    async drain() {
+      while (pending.length) await acknowledge();
+    },
+  };
+}
 const complete = Buffer.from('complete\n');
 const reconnectDelays = [200, 500, 1000];
 export const fileRecoveryWindow = 30_000;
+// Hashing an offered source and unpacking a folder have no wire activity.
+// Budget for slow storage without overflowing Node's signed 32-bit timer.
+export function fileWaitMs(size = 0, minimum = 300_000) {
+  return Math.min(0x7fffffff, minimum + Math.ceil(size / (1024 * 1024)) * 1000);
+}
 const networkErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE',
   'ERR_STREAM_DESTROYED', 'ERR_SOCKET_CLOSED']);
 
@@ -42,6 +147,7 @@ function checkAddress(address) {
 }
 
 function setupSocket(socket) {
+  socket.setNoDelay(true);
   socket.on('error', () => {});
   socket.setTimeout(10000, () => socket.destroy(new FileConnectionError('File channel timed out')));
 }
@@ -103,7 +209,7 @@ async function openFileServer({ pair, ticket, address, port = 0, signal, reconne
   // A bind or abort error may occur before the caller can obtain the result promise.
   result.catch(() => {});
   const sockets = new Set();
-  const server = tls.createServer({ ...settings, cert: pair.cert, key: pair.key, handshakeTimeout: 5000 }, async (socket) => {
+  const server = tls.createServer({ ...(reconnect ? flowSettings : settings), cert: pair.cert, key: pair.key, handshakeTimeout: 5000 }, async (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
     setupSocket(socket);
@@ -155,7 +261,7 @@ async function connectFileServer({ pair, ticket, address, port, signal, reconnec
   checkAddress(address);
   const header = authLine(pair, ticket);
   signal?.throwIfAborted();
-  const socket = tls.connect({ ...settings, host: address, port, ca: pair.cert, servername, rejectUnauthorized: true });
+  const socket = tls.connect({ ...(reconnect ? flowSettings : settings), host: address, port, ca: pair.cert, servername, rejectUnauthorized: true });
   const abort = () => socket.destroy();
   signal?.addEventListener('abort', abort, { once: true });
   setupSocket(socket);
@@ -198,25 +304,30 @@ async function expectPeerEnd(input) {
 }
 
 function readBlock(input, remainder) {
-  return async (length) => {
+  return async (length, flow) => {
     const frame = Buffer.allocUnsafe(length);
     let filled = 0;
+    let boundary = flow ? sliceLength(length) : length;
     while (filled < length) {
       if (!remainder.length) {
         const { value, done } = await input.next();
         if (done) throw new FileConnectionError('File channel closed between blocks');
         remainder = value;
       }
-      const count = Math.min(length - filled, remainder.length);
+      const count = Math.min(boundary - filled, remainder.length);
       remainder.copy(frame, filled, 0, count);
       remainder = remainder.subarray(count);
       filled += count;
+      if (flow && filled === boundary) {
+        await writeTo(flow, credit);
+        boundary += sliceLength(length - filled);
+      }
     }
     return frame;
   };
 }
 
-function sendBlocks({ offer, verifySource, read, progress, signal }) {
+function sendBlocks({ offer, verifySource, read, progress, signal }, advanced) {
   return async (socket, input, initial) => {
     const { line, remainder } = await firstLine(input, initial);
     const match = /^offset (0|[1-9]\d*)$/.exec(line.toString());
@@ -226,20 +337,28 @@ function sendBlocks({ offer, verifySource, read, progress, signal }) {
     }
     await verifySource();
     await writeTo(socket, 'blocks\n');
+    let confirmed = offset;
+    const flow = socket.alpnProtocol === flowProtocol && flowWriter(socket, input, signal,
+      advanced && (() => { confirmed += blockSize; advanced(confirmed); }));
     progress?.(offset);
     for (let position = offset; position < offer.size;) {
       signal.throwIfAborted();
       const length = Math.min(offer.size - position, blockSize);
       const data = await read(position, length);
       if (data.length !== length) throw new Error('Source changed while sending');
-      await writeTo(socket, Buffer.concat([createHash('sha256').update(data).digest(), data]));
+      const frame = Buffer.concat([createHash('sha256').update(data).digest(), data]);
+      if (flow) await flow.write(frame);
+      else await writeTo(socket, frame);
       position += length;
       progress?.(position);
     }
+    if (flow) await flow.drain();
     await verifySource();
+    if (offer.folder) socket.setTimeout(fileWaitMs(offer.size));
     await writeTo(socket, complete);
     const stored = await firstLine(input);
     if (stored.line.toString() !== 'stored' || stored.remainder.length) throw new Error('Peer did not confirm file delivery');
+    advanced?.(offer.size);
     await writeTo(socket, 'received\n');
     await finishWriting(socket);
     await expectPeerEnd(input);
@@ -255,9 +374,10 @@ async function storeBlock(file, data, offset) {
   }
 }
 
-function receiveBlocks({ directory, targetName, offer, maxBytes, progress, signal, remainingBytes, pinnedDirectory, attachment }) {
+function receiveBlocks({ directory, targetName, offer, maxBytes, progress, signal, remainingBytes, pinnedDirectory, attachment, onCommit }, advanced) {
   validateFileOffer(offer, maxBytes);
   if (targetName !== undefined) validateFileDescriptor({ name: targetName, size: offer.size }, maxBytes);
+  attachment?.reserve?.(offer, remainingBytes);
   let offset = 0;
   let stage;
   let receipt;
@@ -293,9 +413,12 @@ function receiveBlocks({ directory, targetName, offer, maxBytes, progress, signa
     const ready = await firstLine(input);
     if (ready.line.toString() !== 'blocks') throw new Error('Unexpected file block header');
     const take = readBlock(input, ready.remainder);
+    const required = receiveBytesNeeded(offer, remainingBytes);
+    let checked = offset;
     while (offset < offer.size) {
       signal.throwIfAborted();
-      const frame = await take(digestSize + Math.min(offer.size - offset, blockSize));
+      const frame = await take(digestSize + Math.min(offer.size - offset, blockSize),
+        socket.alpnProtocol === flowProtocol && socket);
       const payload = frame.subarray(digestSize);
       if (!timingSafeEqual(frame.subarray(0, digestSize), createHash('sha256').update(payload).digest())) {
         throw new Error('File block checksum did not match');
@@ -303,17 +426,29 @@ function receiveBlocks({ directory, targetName, offer, maxBytes, progress, signa
       await storeBlock(stage.file, payload, offset);
       digest.update(payload);
       offset += payload.length;
+      advanced?.(offset);
+      if (offset - checked >= capacityIntervalBytes && offset < offer.size) {
+        await requireReceiveCapacity(current.path, required - offset);
+        checked = offset;
+      }
       progress?.(offset);
+      attachment?.progress?.(offset);
     }
     if (!(await take(complete.length)).equals(complete)) throw new Error('Invalid end of file stream');
     if (!receipt) {
+      if (offer.folder) socket.setTimeout(fileWaitMs(offer.size));
       if (digest.digest('hex') !== offer.sha256) throw new Error('File checksum did not match the offer');
       await stage.file.sync();
       await verifyDirectory();
       if (offer.folder) await requireReceiveCapacity(current.path, offer.size);
-      const commit = offer.folder ? publishCommittedFolder : publishCommittedFile;
       const sealed = attachment && await sealAttachment(stage, offer);
-      receipt = await commit(stage.temporary, current.path, offer.name, targetName, offset, signal, stage.verify);
+      const verify = attachment ? async bytes => {
+        await verifyDirectory();
+        await stage.verify(bytes);
+      } : stage.verify;
+      const args = [stage.temporary, current.path, offer.name, targetName, offset, signal, verify];
+      receipt = await (offer.folder ? publishCommittedFolder(...args, Boolean(attachment), onCommit)
+        : publishCommittedFile(...args, {onCommit}));
       if (attachment) attachment.stored(receipt, sealed);
     }
     await writeTo(socket, 'stored\n');
@@ -343,11 +478,19 @@ export async function listenResumableFile(options) {
 }
 
 export async function connectResumableFile(options) {
-  const receiver = options.directory === undefined ? undefined : receiveBlocks(options);
-  const transfer = receiver?.transfer ?? sendBlocks(options);
-  let recoverUntil;
+  let recoverUntil, attempts = 0, highWater = 0;
+  function advanced(bytes) {
+    // A new socket, resending a prefix, and local write completion do not
+    // prove that an interruption has ended.
+    if (bytes <= highWater) return;
+    highWater = bytes;
+    recoverUntil = undefined;
+    attempts = 0;
+  }
+  const receiver = options.directory === undefined ? undefined : receiveBlocks(options, advanced);
+  const transfer = receiver?.transfer ?? sendBlocks(options, advanced);
   try {
-    for (let attempt = 0; ; attempt += 1) {
+    for (;;) {
       try {
         return await connectFileServer({ ...options, reconnect: true }, transfer);
       } catch (error) {
@@ -355,7 +498,7 @@ export async function connectResumableFile(options) {
         recoverUntil ??= Date.now() + fileRecoveryWindow;
         const remaining = recoverUntil - Date.now();
         if (remaining <= 0) throw error;
-        const backoff = reconnectDelays[attempt] ?? 1500;
+        const backoff = reconnectDelays[attempts++] ?? 1500;
         await delay(Math.min(backoff, remaining), undefined, { signal: options.signal });
         if (Date.now() >= recoverUntil) throw error;
       }

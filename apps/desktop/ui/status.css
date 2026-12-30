@@ -242,6 +242,10 @@ details[open] > summary::after { transform: rotate(45deg); }
 .diagnostic-rows strong { margin-right: 7px; color: var(--ink); }
 .diagnostic-rows [data-tone="ready"] strong { color: var(--green); }
 .diagnostic-rows [data-tone="failed"] strong { color: var(--error); }
+#handoff-history { margin: -8px 0 12px; border-top: 1px solid var(--line); }
+#handoff-history summary { justify-content: flex-start; gap: 10px; color: var(--blue); font-size: 13px; }
+#handoff-history ol { padding: 0; margin: 0; list-style: none; }
+#handoff-history li { padding: 5px 0; font-size: 13px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
 .diagnostic-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
 .diagnostic-actions p { color: var(--muted); font-size: 12px; }
 .diagnostic-actions button { cursor: pointer; padding: 6px 10px; color: var(--blue); font-family: inherit; font-size: 13px;
@@ -766,6 +770,10 @@ body:has(.enlarged) .page-nav {visibility:hidden}
 #login-setting {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:7px 14px;padding:6px 0 18px;border-bottom:1px solid var(--line)}
 #login-setting label,#general .language {font-weight:600}
 #login-setting p,#login-actions {grid-column:1/-1}
+#mac-lock-setting:not([hidden]) {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:7px 14px;padding:16px 0;border-bottom:1px solid var(--line)}
+#mac-lock-setting label {font-weight:600}
+#mac-lock-setting p {grid-column:1/-1}
+#mac-lock-state:empty {display:none}
 #login-state:empty {display:none}
 #login-state {color:var(--blue)}
 #login-state[data-error=true] {color:var(--error)}

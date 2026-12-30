@@ -50,6 +50,12 @@ int main() {
     assert(hintLabel("delivered",local,true).empty() && hintLabel("other",local,false).empty());
     assert(warning.inputAt == 0);
     const std::string v7 = "v7 online local 0 0 0 0 0 legacy none ";
+    auto lockedScreen = parseStatus(v7+"peer-locked 118\n");
+    assert(lockedScreen && lockedScreen->input == InputNotice::Locked && canShowInputHint(*lockedScreen));
+    assert(hintLabel("input",*lockedScreen,true)==L"那边锁屏啦，解锁后再过去吧。");
+    assert(hintLabel("input",*lockedScreen,false)==L"对方电脑已锁屏，请先解锁");
+    assert(parseStatus(v7+"peer-dark 119\n")->input==InputNotice::Dark);
+    assert(!parseStatus(v7+"peer-locked 0\n"));
     const auto timed = parseStatus(v7+"elevated-input 1797890123456\n").value();
     assert(timed.inputAt == 1797890123456ull && timed.input == warning.input && canShowInputHint(timed));
     assert(timed != parseStatus(v7+"elevated-input 1797890123457").value());
@@ -150,6 +156,32 @@ int main() {
     assert(!shouldAnimateArrival(local, arrived, true));
     arrived.typing = true;
     assert(!shouldAnimateArrival(remote, arrived, true));
+
+    const std::string firstId(32,'a'), secondId(32,'b');
+    const auto big=parsePasteProgress(firstId+" 3221225472 10737418240 1048576 64 文档\n");
+    assert(big.size()==1 && big[0].count==64 && big[0].percent()==30 && big[0].remaining()==7*1024);
+    assert(hintLabel("limit",local,true)==L"文件数量或大小超限");
+    assert(hintLabel("source",local,false)==L"文件不可用，请重新复制");
+    assert(hintLabel("space",local,true)==L"收件磁盘空间不足");
+    assert(hintLabel("attachment-limit",local,false)==L"附件最多 16 项，共 1 GiB");
+    const auto firstLine=firstId+" 9 10 2 1 报表 1.png\n";
+    const auto secondLine=secondId+" 0 0 0 0 \n";
+    PasteSnapshot snapshot{L"a",parsePasteProgress(firstLine+secondLine)};
+    assert(snapshot.tasks.size()==2 && snapshot.tasks.front().name=="报表 1.png");
+    assert(snapshot.tasks.front().percent()==90 && snapshot.tasks.front().remaining()==1);
+    assert(snapshot.tasks.back().percent()==-1 && snapshot.tasks.back().remaining()==0);
+    assert(snapshot.tasks.back().name.empty());
+    assert(snapshot.contains(L"a",firstId) && !snapshot.contains(L"b",firstId));
+    snapshot.tasks.erase(snapshot.tasks.begin());
+    assert(!snapshot.contains(L"a",firstId) && snapshot.contains(L"a",secondId));
+    for (const auto& invalid : {firstLine+firstLine,firstLine+secondId+" 1 2 3 4 t",firstId+" 1 2 3 4\n",
+         firstId+" 11 10 1 1 x\n",firstId+" 1 -1 0 1 x\n",firstId+" 0 2 18446744073709551616 1 x\n",
+         std::string(32,'A')+" 1 1 1 1 x\n"}) assert(parsePasteProgress(invalid).empty());
+    assert(parsePasteProgress(firstId+" 1 2 0 1 a/b\n").front().name.empty());
+    assert(parsePasteProgress(firstId+" 0 18446744073709551615 2 1 x\n").front().remaining()==(1ULL<<63));
+    std::string many;
+    for (char ch='0';ch<='7';++ch) many+=std::string(32,ch)+" 1 1 1 1 t\n";
+    assert(parsePasteProgress(many).size()==8 && parsePasteProgress(many+firstLine).empty());
 
     using screen_edge::Bounds;
     using screen_edge::Edge;

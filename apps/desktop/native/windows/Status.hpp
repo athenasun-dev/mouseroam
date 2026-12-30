@@ -2,7 +2,10 @@
 #pragma once
 #include "NativeLocalization.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cstdint>
+#include <vector>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -27,7 +30,7 @@ enum class Connection { Starting, Waiting, Online, Disconnected, Stopped };
 enum class Focus { None, Local, Peer };
 enum class LayoutEdge { Legacy, Blocked, Left, Right, Up, Down };
 enum class TransferNotice { None, Pending, Received, Delivered, Failed };
-enum class InputNotice { None, Elevated, Denied, Placement };
+enum class InputNotice { None, Elevated, Denied, Placement, Locked, Dark };
 
 struct Status {
     Connection connection = Connection::Stopped;
@@ -43,6 +46,55 @@ struct Status {
     unsigned long long inputAt = 0;
 
     bool operator==(const Status&) const = default;
+};
+
+struct PasteProgress {
+    std::string id, name;
+    std::uint64_t done{}, total{}, rate{}, count{};
+    int percent() const {
+        return !total ? -1 : done>=total ? 100 : std::min(99,static_cast<int>(100.0*done/total));
+    }
+    std::uint64_t remaining() const {
+        if (!rate || total<=done) return 0;
+        const auto left=total-done;
+        return left/rate+(left%rate!=0);
+    }
+    bool operator==(const PasteProgress&) const = default;
+};
+
+// A missing, truncated or ambiguous snapshot must never leave a clickable
+// target from the preceding poll. Only a filename (no path) may be displayed.
+inline std::vector<PasteProgress> parsePasteProgress(std::string_view text) {
+    std::vector<PasteProgress> result;
+    while (!text.empty()) {
+        const auto end=text.find('\n');
+        if (result.size()>=8 || end==text.npos || end<41) return {};
+        auto line=text.substr(0,end);
+        text.remove_prefix(end+1);
+        PasteProgress task;
+        task.id=line.substr(0,32);
+        if (line[32]!=' ' || task.id.find_first_not_of("0123456789abcdef")!=task.id.npos ||
+            std::any_of(result.begin(),result.end(),[&](const auto& old){return old.id==task.id;})) return {};
+        line.remove_prefix(33);
+        for (auto number:{&task.done,&task.total,&task.rate,&task.count}) {
+            const auto parsed=std::from_chars(line.data(),line.data()+line.size(),*number);
+            if (parsed.ec!=std::errc{} || parsed.ptr==line.data()+line.size() || *parsed.ptr!=' ') return {};
+            line.remove_prefix(parsed.ptr-line.data()+1);
+        }
+        if (line.size()>1024 || (task.total && task.done>task.total)) return {};
+        if (std::none_of(line.begin(),line.end(),[](unsigned char ch){return ch<32 || ch=='/' || ch=='\\';}))
+            task.name=line;
+        result.push_back(std::move(task));
+    }
+    return result;
+}
+
+struct PasteSnapshot {
+    std::wstring space;
+    std::vector<PasteProgress> tasks;
+    bool contains(const std::wstring& generation,const std::string& id) const {
+        return space==generation && std::any_of(tasks.begin(),tasks.end(),[&](const auto& t){return t.id==id;});
+    }
 };
 
 struct ArrivalOffset {
@@ -112,6 +164,8 @@ inline std::optional<Status> parseStatus(const std::string& text) {
     if (input == "elevated-input") result.input = InputNotice::Elevated;
     else if (input == "input-denied") result.input = InputNotice::Denied;
     else if (input == "pointer-placement") result.input = InputNotice::Placement;
+    else if (input == "peer-locked") result.input = InputNotice::Locked;
+    else if (input == "peer-dark") result.input = InputNotice::Dark;
     else if (input != "none") return std::nullopt;
     if (version == "v7") {
         if (at.size() > 13 || (at.size() > 1 && at.front() == '0')) return std::nullopt;
@@ -159,6 +213,8 @@ inline std::wstring_view inputLabel(InputNotice notice, bool byPet) {
                                                   : mrText(L"当前窗口限制了切屏\n按 Alt + Tab 换个窗口重试");
         case InputNotice::Denied: return byPet ? mrText(L"我没能送出操作，再试一次吧。") : mrText(L"未能发送键鼠操作，请重试");
         case InputNotice::Placement: return byPet ? mrText(L"我没能移到位，再试一次吧。") : mrText(L"Windows 指针未就位，请重试");
+        case InputNotice::Locked: return byPet ? mrText(L"那边锁屏啦，解锁后再过去吧。") : mrText(L"对方电脑已锁屏，请先解锁");
+        case InputNotice::Dark: return byPet ? mrText(L"那边还没亮，再推一次吧。") : mrText(L"对方屏幕未亮，请稍后再推一次");
         case InputNotice::None: return L"";
     }
     return L"";
@@ -166,6 +222,10 @@ inline std::wstring_view inputLabel(InputNotice notice, bool byPet) {
 
 inline std::wstring hintLabel(std::string_view reason, const Status& status, bool byPet) {
     if (reason == "input" && canShowInputHint(status)) return std::wstring(inputLabel(status.input,byPet));
+    if (reason == "limit") return mrText(L"文件数量或大小超限");
+    if (reason == "source") return mrText(L"文件不可用，请重新复制");
+    if (reason == "space") return mrText(L"收件磁盘空间不足");
+    if (reason == "attachment-limit") return mrText(L"附件最多 16 项，共 1 GiB");
     if (reason == "ready") return byPet ? mrText(L"搬好啦，再按 {0}",L"Ctrl+V") : mrText(L"再按 {0}",L"Ctrl+V");
     if (reason == "preparing") return byPet ? mrText(L"正在搬运…") : mrText(L"正在准备…");
     if (reason == "failed") return byPet ? mrText(L"没搬成功，再复制一次吧。") : mrText(L"请重新复制");

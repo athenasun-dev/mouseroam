@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
 import WebKit
+import LocalAuthentication
 
 @MainActor
 final class DesktopWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
@@ -22,6 +23,7 @@ final class DesktopWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
     private var shuttingDown = false
     private var backgroundLaunch = false
     private var loginAttempted = false
+    private var updatingLockControl = false
     var needsLoginFallback: Bool { !shuttingDown && launcher == nil }
 
     init(port: UInt16, runtime: URL, node: URL) {
@@ -101,15 +103,24 @@ final class DesktopWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         configuration.userContentController.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.websiteDataStore = .nonPersistent()
         let messages = LaunchMessages()
-        messages.login = { [weak self] signal, message in
+        messages.command = { [weak self] signal, message in
             guard let self, self.ready, !self.shuttingDown, !self.reportingFailure,
                   let page = self.webView, message.webView === page, message.name == "launch",
                   message.frameInfo.securityOrigin.protocol == "http",
                   message.frameInfo.securityOrigin.host == "127.0.0.1",
                   message.frameInfo.securityOrigin.port == Int(self.port),
-                  LoginItem.accepts(signal, page: page.url, port: self.port),
                   signal == "login-get" || (self.window?.isVisible == true && self.window?.isMiniaturized == false)
                   else { return }
+            if signal.hasPrefix("diagnostic-copy:") {
+                self.copyDiagnostics(signal, page: page)
+                return
+            }
+            guard LoginItem.accepts(signal.hasPrefix("mac-lock-") ? "login-on" : signal, page: page.url, port: self.port)
+                else { return }
+            if signal == "mac-lock-on" || signal == "mac-lock-off" {
+                self.updateLockControl(enabled: signal == "mac-lock-on", page: page)
+                return
+            }
             let state = LoginItem.current()?.request(signal) ?? .unsupported
             page.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('mouseroam-login',{detail:state}))",
                 arguments: ["state": state.rawValue], in: nil, in: .page)
@@ -125,6 +136,56 @@ final class DesktopWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         stage.addSubview(webView)
         self.webView = webView
         beginSplash()
+    }
+
+    private func copyDiagnostics(_ signal: String, page: WKWebView) {
+        let parts = signal.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].utf8.count == 16,
+              parts[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        var copied = false
+        defer {
+            page.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('mouseroam-diagnostic-copy',{detail:{id,ok}}))",
+                arguments: ["id": String(parts[1]), "ok": copied], in: nil, in: .page)
+        }
+        let text = parts[2]
+        guard !NSApp.isHidden, !page.isHiddenOrHasHiddenAncestor, splash == nil,
+              page.url?.absoluteString == "http://127.0.0.1:\(port)/#diagnostics",
+              let version = Bundle.main.object(forInfoDictionaryKey: "MouseRoamVersion") as? String,
+              text.utf16.count <= 8192, text.utf8.contains(10), !text.utf8.contains(0),
+              text.hasPrefix("MouseRoam v\(version)") else { return }
+        // Keep OS handoff local. FileClipboard applies the ordinary sharing policy
+        // to this user-initiated copy and marks only received copies as transient.
+        let item = NSPasteboardItem()
+        guard item.setString(String(text), forType: .string) else { return }
+        let board = NSPasteboard.general
+        board.prepareForNewContents(with: .currentHostOnly)
+        copied = board.writeObjects([item])
+    }
+
+    // The web page can only request a change. Verify the Mac owner here,
+    // never on a peer and never as part of a lock-screen handoff.
+    private func updateLockControl(enabled: Bool, page: WKWebView) {
+        guard !updatingLockControl else { return }
+        updatingLockControl = true
+        Task {
+            var saved = false
+            defer {
+                updatingLockControl = false
+                page.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('mouseroam-lock',{detail:saved}))",
+                    arguments: ["saved": saved], in: nil, in: .page)
+            }
+            let commands = LocalFileCommands(port: port)
+            guard let before = try? await commands.readClipboard("settings"), let generation = before.generation else { return }
+            if enabled {
+                let context = LAContext()
+                let reason = mrText("允许已信任设备在这台 Mac 锁屏时使用键鼠")
+                guard (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true else { return }
+            }
+            guard !shuttingDown, ready, page === webView, window?.isVisible == true,
+                  window?.isMiniaturized == false, LoginItem.accepts("login-on", page: page.url, port: port),
+                  let body = try? JSONSerialization.data(withJSONObject: ["key":"macLockControl","value":enabled]) else { return }
+            saved = (try? await commands.run("settings", json: body, generation: generation)) != nil
+        }
     }
 
     private func pageSignal(_ signal: String) {

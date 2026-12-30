@@ -22,7 +22,7 @@ struct AttachmentClient: Sendable {
         let folder: Bool?
     }
 
-    static func paths(_ data: Data) throws -> [URL] {
+    static func paths(_ data: Data, allowingFolders: Bool = false) throws -> [URL] {
         guard !data.isEmpty, data.count <= 128 * 1024, let raw = String(data: data, encoding: .utf8) else {
             throw URLError(.cannotDecodeContentData)
         }
@@ -34,9 +34,11 @@ struct AttachmentClient: Sendable {
         return try parts.map { part in
             let path = String(part)
             guard path.hasPrefix("/"), !path.hasSuffix("/"), !path.contains("/../"), !path.contains("/./"),
-                  try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeRegular
+                  !path.contains("//"), !path.hasSuffix("/."), !path.hasSuffix("/.."),
+                  let type = try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
+                  type == .typeRegular || (allowingFolders && type == .typeDirectory)
             else { throw URLError(.badServerResponse) }
-            let file = URL(fileURLWithPath: path, isDirectory: false)
+            let file = URL(fileURLWithPath: path, isDirectory: type == .typeDirectory)
             let task = file.deletingLastPathComponent()
             let cache = task.deletingLastPathComponent()
             guard directory == nil || directory == task,
@@ -51,14 +53,18 @@ struct AttachmentClient: Sendable {
         }
     }
 
-    func prepare(id: String, generation: String? = nil) async throws -> [URL] {
+    enum Failure: Error { case limit }
+    enum Source: String { case legacy = "paste-attachment-clipboard", clipboard = "relay-clipboard", drag = "relay-drag" }
+
+    func prepare(id: String, generation: String? = nil, source: Source = .legacy) async throws -> [URL] {
         guard id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw URLError(.badURL) }
         let http = URLSession(configuration: .ephemeral, delegate: AttachmentSession(), delegateQueue: nil)
         defer { http.invalidateAndCancel() }
         func request(_ route: String, paste: Bool) async throws -> Data {
             let address = URL(string: "http://127.0.0.1:\(port)/\(route)")!
-            var request = URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: paste ? 310 : 2)
+            var request = URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData,
+                                     timeoutInterval: paste ? (source == .legacy ? 310 : 1800) : 2)
             request.setValue(session, forHTTPHeaderField: "X-CrossScreen-Session")
             request.setValue("1", forHTTPHeaderField: "X-CrossScreen-Native")
             if let generation { request.setValue(generation, forHTTPHeaderField: "X-MR-Generation") }
@@ -68,13 +74,17 @@ struct AttachmentClient: Sendable {
                 request.httpBody = try JSONEncoder().encode(["id":id])
             }
             let (response, metadata) = try await http.data(for: request)
+            if paste, let reply = metadata as? HTTPURLResponse, reply.url == address, reply.statusCode == 413 {
+                throw Failure.limit
+            }
             guard let reply = metadata as? HTTPURLResponse, reply.url == address, reply.statusCode == 200,
                   !paste || reply.mimeType == "application/octet-stream",
                   !paste || generation == nil || reply.value(forHTTPHeaderField:"X-MR-Generation") == generation
             else { throw URLError(.badServerResponse) }
             return response
         }
-        let files = try Self.paths(await request("paste-attachment-clipboard", paste: true))
+        let files = try Self.paths(await request(source.rawValue, paste: true), allowingFolders: source != .legacy)
+        if source != .legacy { return files }
         let current = try JSONDecoder().decode(Current.self, from: await request("native-finder-paste", paste: false))
         guard current.enabled, current.id == id, !current.blocked, current.folder != true else { throw URLError(.cancelled) }
         return files
@@ -102,6 +112,9 @@ struct AttachmentClient: Sendable {
 // always the user's next native shortcut. Never inspect an editor or replay
 // input. State changes run on the adapter's main run loop.
 final class AttachmentPaste: @unchecked Sendable {
+    // In the desktop app the UI owns every batch. A new selection disarms
+    // this shortcut but must not cancel an earlier request already dispatched.
+    var relayPress: ((String, Int) -> Void)?
     private let client: AttachmentClient
     private let board: NSPasteboard
     private let allowed: () -> Bool
@@ -171,6 +184,10 @@ final class AttachmentPaste: @unchecked Sendable {
         // transit. Don't let an old local clipboard item leak into a new chat.
         if preparation != nil { return true }
         guard allowed() else { notice("excluded"); return false }
+        if let relayPress {
+            relayPress(selection, clipboard)
+            return true
+        }
         displayed = nil
         let generation = epoch
         notice("preparing \(clipboard)")

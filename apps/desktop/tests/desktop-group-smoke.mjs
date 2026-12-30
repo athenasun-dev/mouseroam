@@ -20,7 +20,7 @@ await writeFile(adapter, '#!' + process.execPath + '\n' +
   "const fs=require('node:fs'), trigger=process.env.CROSSSCREEN_SETTINGS_FILE+'.point';fs.watchFile(trigger,{interval:40,persistent:false},()=>{if(fs.existsSync(trigger)){console.log('group-point 800 -900');console.log('offer up 5000')}});\n" +
   "const monitor=trigger+'.display';function screen(){const tag=fs.existsSync(monitor)?fs.readFileSync(monitor,'utf8'):'a';if(/^[ab]$/.test(tag))report(tag);} screen();fs.watchFile(monitor,{interval:40,persistent:false},screen);\n" +
   "const hotkey=trigger+'.jump';fs.watchFile(hotkey,{interval:40,persistent:false},()=>{if(fs.existsSync(hotkey))console.log('group-jump k'+fs.readFileSync(hotkey,'utf8'));});\n" +
-   "console.log('ready'); let edge='right'; require('node:readline').createInterface({input:process.stdin}).on('line',l=>{ if(l.startsWith('cursor-locator '))fs.writeFileSync(trigger+'.locator',l); if(l.startsWith('jump-keys '))fs.writeFileSync(trigger+'.bindings',l); if(l.startsWith('recover-control '))console.log('input-result '+l.split(' ')[2]+' clear'); if(l.startsWith('layout-spans '))fs.writeFileSync(trigger+'.spans',l); if(l.startsWith('layout-edge ')) edge=l.split(' ')[1]; if(l==='group-jump') console.log('offer '+edge+' 5000'); if(l.startsWith('offer ')) console.log('accepted'); });\n", { mode: 0o700 });
+   "console.log('ready'); let edge='right'; require('node:readline').createInterface({input:process.stdin}).on('line',l=>{ if(l.startsWith('cursor-locator '))fs.writeFileSync(trigger+'.locator',l); if(l.startsWith('jump-keys '))fs.writeFileSync(trigger+'.bindings',l); if(l.startsWith('recover-control '))console.log('input-result '+l.split(' ')[2]+' clear'); if(l.startsWith('layout-spans '))fs.writeFileSync(trigger+'.spans',l); if(l.startsWith('layout-edge ')) edge=l.split(' ')[1]; if(l==='group-jump') console.log('offer '+edge+' 5000'); if(l.startsWith('offer ')){const state=fs.existsSync(trigger+'.gate')?fs.readFileSync(trigger+'.gate','utf8'):''; console.log(['locked','dark'].includes(state)?'return '+state:'accepted');} if(l==='return locked'||l==='return dark')console.error('[handoff-check] peer-'+ l.slice(7)); });\n", { mode: 0o700 });
 let sharedPort;
 for (;;) {
   const port = randomInt(20000, 30000);
@@ -39,7 +39,7 @@ async function until(check, error) {
     if (result) return result;
     await delay(30);
   }
-  assert.fail(error);
+  assert.fail(typeof error === 'function' ? error() : error);
 }
 
 async function start(name) {
@@ -82,10 +82,16 @@ const native = async (index,path,body) => {
   return fetch(devices[index].url+path,{method:body===undefined?'GET':'POST',headers,body:binary||typeof body==='string'?body:JSON.stringify(body)});
 };
 async function waitGroup(size) {
-  for (const app of devices) if (app) await until(async()=>{
-    const s=await state(app);
-    return s.group?.devices.filter(d=>d.online).length===size;
-  },'membership mismatch: '+size);
+  for (const [index,app] of devices.entries()) if (app) {
+    let online, direct, isolated;
+    await until(async()=>{
+      const {group}=await state(app);
+      online=group?.devices.filter(d=>d.online).length;
+      direct=group?.direct?.length;
+      isolated=group?.isolated;
+      return online===size;
+    },()=>`membership mismatch: expected=${size} device=${index} online=${online} direct=${direct} isolated=${isolated}`);
+  }
 }
 try {
   let host=await start('host');
@@ -210,6 +216,19 @@ try {
   const fields=async()=>readFile(origin.settings+'.point.bindings','utf8').catch(()=>'');
   await until(async()=>/^jump-keys 1 1293 [0-9]+$/.test(await fields()),'binding not delivered');
   const handle=(await fields()).split(' ').at(-1);
+  async function lockedTarget(mode) {
+    const prior=(await state(origin)).handoffCheck?.at;
+    await writeFile(devices[2].settings+'.point.gate','locked');
+    assert.equal((await command(origin,{action:'jump',to:ids[2]})).status,202);
+    await until(async()=>{
+      const item=(await state(origin)).handoffCheck;
+      return item?.reason==='peer-locked' && item.at!==prior;
+    },mode+' did not return the lock reason');
+    await checkFocus(1,1);
+    await writeFile(devices[2].settings+'.point.gate','unlocked');
+    console.log('PASS: '+mode+' declined a locked target, sender kept control');
+  }
+  await lockedTarget('free');
   await writeFile(origin.settings+'.point.jump',handle);
   await checkFocus(1,2);
   assert.equal(await locator(origin),'cursor-locator 1 ragdoll','temporary focus loss changed local preference');
@@ -513,6 +532,7 @@ try {
   assert.equal((await access(2,1,4)).status,202);
   await until(async()=> (await command(devices[1],{action:'jump',to:ids[2]})).status===503,'fixed control ignored device policy');
   assert.equal((await access(2,1,7)).status,202);
+  await lockedTarget('fixed');
   await until(async()=> (await command(devices[1],{action:'jump',to:ids[2]})).status===202,'fixed permissions not restored');
   await focus(ids[2]);
   await devices[2].stop();

@@ -61,13 +61,15 @@ private final class PetHandleView: NSView {
     var beginDrag: (() -> Void)?
     var updateDrag: (() -> Void)?
     var endDrag: (() -> Void)?
+    var clicked: (() -> Void)?
+    private var moved = false
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
-    override func mouseDown(with event: NSEvent) { beginDrag?() }
-    override func mouseDragged(with event: NSEvent) { updateDrag?() }
-    override func mouseUp(with event: NSEvent) { endDrag?() }
+    override func mouseDown(with event: NSEvent) { moved = false; beginDrag?() }
+    override func mouseDragged(with event: NSEvent) { moved = true; updateDrag?() }
+    override func mouseUp(with event: NSEvent) { endDrag?(); if !moved { clicked?() } }
 
     override func draw(_ dirtyRect: NSRect) {
         let pill = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
@@ -153,6 +155,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var attachmentHint: AttachmentHint?
     private var lastHintAt: Int64 = 0
+    private var lastDisplayAt: Int64 = 0
     private var pasteMonitor: Any?
     private let prepareItem = NSMenuItem(title: mrText("准备聊天附件"), action: #selector(prepareAttachment), keyEquivalent: "")
     private var spriteTask: Task<Void, Never>?
@@ -167,6 +170,10 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var feedingView: FeedingView?
     private var edgeDrag: EdgeDragController?
     private var fileClipboard: FileClipboard?
+    private lazy var pasteProgress = PasteProgressBubble(commands: commands)
+    private lazy var relay = FileRelay(port: port)
+    private lazy var relayBubble = FileRelayBubble(relay)
+    private let relayItem = NSMenuItem(title: mrText("文件接力"), action: #selector(showRelay), keyEquivalent: "")
     private var historyPoll: Task<Void, Never>?
     private var historyObserver: NSObjectProtocol?
     private var lastExternalApp: NSRunningApplication?
@@ -257,6 +264,9 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         makePanel()
         spriteTask = Task { [weak self] in await self?.pollSprite() }
         if nativeDragPreview { edgeDrag = EdgeDragController(port: port) }
+        edgeDrag?.unclaimedDrop = { [weak self] drop, point in
+            self?.relay.offer(drop, at: point) ?? .unavailable
+        }
         fileClipboard = FileClipboard(port: port) { [weak self] enabled, available, textEnabled, imageEnabled in
             self?.clipboardItem.state = enabled ? .on : .off
             self?.pasteItem.isEnabled = available
@@ -266,6 +276,14 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         fileClipboard?.attachmentNotice = { [weak self] value in self?.showAttachmentNotice(value) }
         fileClipboard?.attachmentHintLocation = { [weak self] in self?.hintLocation ?? "missed" }
+        fileClipboard?.relay = { [weak self] id, name, count, folder, sequence, generation in
+            let press = FileRelay.Press(id: id, sequence: sequence, name: name, count: count, folder: folder, size: nil)
+            self?.relay.begin(press, at: NSEvent.mouseLocation, generation: generation)
+        }
+        relay.overLimit = { [weak self] in self?.showAttachmentNotice("attachment-limit") }
+        relay.published = { [weak self] revision, generation in
+            self?.fileClipboard?.relayPublished(revision, generation: generation)
+        }
         noteForegroundApplication()
         historyObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -278,11 +296,27 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         makeMenu()
         refresh()
-        feed.start { [weak self] status in
+        feed.start { [weak self] snapshot, generation in
             guard let self else { return }
+            self.pasteProgress.receive(snapshot.pasteTasks ?? [], generation: generation, stopped: snapshot.connection == .stopped)
+            var status = snapshot
+            status.pasteTasks = nil
             defer {
+                if self.attachmentHint?.state.isDisplay == true &&
+                    (status.inputNotice == nil || status.focus == .peer || status.paused == true || status.peerPaused == true) {
+                    self.clearAttachmentHint()
+                }
                 if let notice = status.attachmentNotice {
                     self.showAttachmentNotice(notice, at: status.attachmentNoticeAt, revision: status.attachmentRevision)
+                } else if let value = status.inputNotice, let at = status.inputNoticeAt,
+                          at > self.lastDisplayAt, let state = AttachmentNotice(rawValue: value), state.isDisplay {
+                    self.lastDisplayAt = at
+                    let remaining = min(3.5, 3.5 - (Date().timeIntervalSince1970 - Double(at)/1000))
+                    if remaining > 0, status.focus != .peer, self.attachmentHint?.state.isDisplay != false {
+                        self.attachmentHint = AttachmentHint(state: state, until: ProcessInfo.processInfo.systemUptime + remaining,
+                            revision: 0, noticeAt: at, pointer: NSEvent.mouseLocation)
+                        self.updateAttachmentHint()
+                    }
                 }
             }
             guard self.status != status else { return }
@@ -321,6 +355,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.expireSprite()
                 self?.samplePointer()
                 self?.updateAttachmentHint()
+                self?.updateRelay()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -342,6 +377,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         spriteTask?.cancel()
         edgeDrag?.stop()
         fileClipboard?.stop()
+        relay.setOnline(false)
         historyPanel?.dismiss()
         historyPoll?.cancel()
         if let historyObserver { NSWorkspace.shared.notificationCenter.removeObserver(historyObserver) }
@@ -382,6 +418,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         grip.beginDrag = { [weak self] in self?.beginPetDrag() }
         grip.updateDrag = { [weak self] in self?.samplePointer() }
         grip.endDrag = { [weak self] in self?.endPetDrag() }
+        grip.clicked = { [weak self] in self?.showRelay() }
         handle.contentView = grip
         handle.backgroundColor = .clear
         handle.isOpaque = false
@@ -420,6 +457,8 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         reloadLanguage()
+        relayItem.title = mrText("文件接力") + " · " + String(relay.batches.count)
+        relayItem.isEnabled = !relay.batches.isEmpty
         // Users should be able to opt out even if they decline input access.
         cancelLoginItem.isHidden = true
         if desktopWindow?.needsLoginFallback == true, let item = LoginItem.current() {
@@ -469,6 +508,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(clipboardItem)
         menu.addItem(NSMenuItem(title: mrText("剪贴板历史"), action: #selector(openClipboardHistory), keyEquivalent: ""))
         menu.addItem(prepareItem)
+        menu.addItem(relayItem)
         menu.addItem(pasteItem)
         menu.addItem(visibilityItem)
         let placement = NSMenuItem(title: mrText("桌宠位置"), action: nil, keyEquivalent: "")
@@ -492,6 +532,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         feedingView?.update(status)
         edgeDrag?.update(status)
         fileClipboard?.update(status)
+        relay.setOnline(status.connection == .online)
         visibilityItem.title = hidden ? mrText("显示桌宠") : mrText("隐藏桌宠")
         leftItem.state = onLeft ? .on : .off
         rightItem.state = onLeft ? .off : .on
@@ -591,7 +632,7 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             }
-            try? await Task.sleep(for: .milliseconds(spriteVisible == true && !hidden ? 40 : 100))
+            try? await Task.sleep(for: .milliseconds(hidden ? 240 : spriteVisible == true ? 40 : 100))
         }
     }
 
@@ -939,6 +980,15 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleImageClipboard() { fileClipboard?.toggleImage() }
     @objc private func pasteFileClipboard() { fileClipboard?.paste() }
     @objc private func prepareAttachment() { fileClipboard?.prepareAttachment() }
+    @objc private func showRelay() {
+        if !relay.batches.isEmpty { relay.reopen() }
+    }
+
+    private func updateRelay() {
+        relayBubble.update { [weak self] screen in self?.petOnScreen(screen) }
+        let occupied = relayBubble.window.flatMap { $0.isVisible ? $0.frame : nil }
+        pasteProgress.update(pet: { self.petOnScreen($0) }, avoiding: occupied)
+    }
 
     private func updateStatusLabels(on screen: NSScreen? = nil, onlyIfMoved: Bool = false) {
         let besidePet = (status.paused == true || status.connection == .disconnected) &&
@@ -994,26 +1044,25 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateAttachmentHint() {
         guard var hint = attachmentHint else { return }
-        guard ProcessInfo.processInfo.systemUptime < hint.until, status.connection == .online,
-              let clipboard = fileClipboard else {
+        guard ProcessInfo.processInfo.systemUptime < hint.until, status.connection == .online, PasteProgressBubble.unlocked else {
             clearAttachmentHint()
             return
         }
         // Another process publishes the pasteboard first. Wait for its revision if
         // the local pasteboard server has not caught up, never accept a newer copy.
-        let revision = clipboard.clipboardRevision
+        let revision = hint.state.isDisplay ? 0 : (fileClipboard?.clipboardRevision ?? -1)
         if !hint.appeared, revision < hint.revision { return }
         let pointer = NSEvent.mouseLocation
         guard revision == hint.revision, let screen = hintScreen(at:pointer) else {
             if hint.state == .ready, !hint.appeared, let at = hint.noticeAt {
-                clipboard.reportAttachmentHint("missed",at:at)
+                fileClipboard?.reportAttachmentHint("missed",at:at)
             }
             clearAttachmentHint()
             return
         }
         // Only a ready notice needs our file marker. A busy pasteboard can
         // briefly hide its types, so retry on the normal timer for this revision.
-        if hint.state == .ready, !hint.appeared, clipboard.attachmentRevision != hint.revision { return }
+        if hint.state == .ready, !hint.appeared, fileClipboard?.attachmentRevision != hint.revision { return }
         // The pet can arrive after the transfer ring disappears. Re-evaluate
         // its visibility without making a pointer bubble chase every motion.
         let pet = petOnScreen(screen)
@@ -1061,9 +1110,13 @@ final class PetApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let initial = !hint.appeared
         hint.appeared = bubble.isVisible
         attachmentHint = hint
+        if hint.state.isDisplay, hint.appeared, initial || moved, let at = hint.noticeAt,
+           let json = try? JSONSerialization.data(withJSONObject: ["at":at, "hint":hintLocation]) {
+            Task { [commands] in _ = try? await commands.run("native-input-hint",json:json,timeout:1) }
+        }
         guard hint.state == .ready, hint.appeared else { return }
         if let at = hint.noticeAt {
-            if initial || moved { clipboard.reportAttachmentHint(hintLocation,at:at) }
+            if initial || moved { fileClipboard?.reportAttachmentHint(hintLocation,at:at) }
         } else if initial {
             // The explicit menu path can be used without the input adapter.
             pasteMonitor = NSEvent.addGlobalMonitorForEvents(matching:.keyDown) { [weak self] event in

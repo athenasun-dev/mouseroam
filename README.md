@@ -2,11 +2,11 @@
 
 **Share one mouse and keyboard between Mac and Windows.**
 
-Slide past a screen edge to move the pointer and keyboard focus together. Copy text, images or files between computers on your local network. Mo, the optional desktop cat, follows the active screen.
+Slide past a screen edge to move the pointer and keyboard focus together. Copy text, images or files between computers on your local network. Mo, the optional desktop cat, stays on the active computer. In this build, a ring highlights the pointer after a crossing. No cat follows the pointer.
 
 [简体中文](README.zh-CN.md) · [Build from source](BUILDING.md) · [Privacy](PRIVACY.md) · [Contributing](CONTRIBUTING.md)
 
-> **Source candidate `2.1.0-rc.7`** · No public installers are available. Target platforms are Apple silicon Macs and x64 Windows PCs. Physical testing, installation and distribution signing remain pending. Original project code uses MPL-2.0.
+> **Development source `2.2.0-dev.11`** · Targets Apple silicon Macs and Windows x64 PCs. This checkout contains source only. Installation and two-computer use of the build from this source still need verification. Original project code uses MPL-2.0.
 
 ## Try it at a two-computer desk
 
@@ -26,7 +26,7 @@ Use two machines you control on a trusted network. The current test targets are 
 1. **Check the source.** Build a source checkout with the [build guide](BUILDING.md). The steps below apply only to separately supplied matching test builds. Use the same approved test batch. Compare the SHA-256 value from your provider with `shasum -a 256 "FILE"` in Terminal or `Get-FileHash -Algorithm SHA256 "FILE"` in PowerShell. Substitute the actual file path. Stop if the source is unclear, a value differs or the system blocks installation. Keep system protections enabled.
    - **Mac** · Drag MouseRoam from the DMG to Applications. Eject the image and launch the app from Applications.
    - **Windows** · Run `MouseRoam-Setup.exe` for your account. Use the suggested folder and open MouseRoam from Start.
-   - **Backup ZIP** · If using this option, extract the entire folder to a permanent location and open `MouseRoam.app` or `MouseRoam.exe`. Keep one copy running per machine.
+   - **Check the build.** The Mac development app uses an ad hoc signature and has not been notarized. The Windows development installer is unsigned. An archive of source code is for building the app. It cannot replace an installer blocked by the operating system.
 2. **Check prerequisites.** On macOS, review the Input Monitoring and Accessibility prompts for MacInput. The Windows main window needs the WebView2 Runtime.
 3. **Review sharing before pairing.** Read the sharing summary on both computers. Choose **Manage sharing** to turn off anything you do not need. Confirm content types, directions and recipients. The default workspace starts with text, image and file clipboard categories enabled. Eligible devices can share once paired and permitted. Additional workspaces start with these categories off. Use a clean test account and clipboard for the first connection.
 4. **Pair locally.** Choose **Show a code on this computer** on one device. Choose **Enter the other computer’s code** on the other. Enter the local address and six-digit code shown on the first. Keep the code private. A separate workspace is optional.
@@ -34,12 +34,26 @@ Use two machines you control on a trusted network. The current test targets are 
 
 ## Everyday use
 
-- **File or attachment?** Copy a sample file. Paste once into a folder in Finder or File Explorer. In a chat or mail app that accepts files, paste once to prepare a local copy. Wait for it to be ready, check the conversation, then paste again. Some apps upload before you press Send. Use a file you can share. Transfer folders through the file manager.
+**Paste once and wait for the transfer to finish.** MouseRoam tries to catch a second shortcut in the same folder. If the folder changes, you copy something locally or the app takes too long to confirm the target, the system may paste your local clipboard instead. Use test files and check the destination before trying again.
+
+- **Paste into a folder.** Use the same version on both computers. In Finder or File Explorer, paste up to 64 top-level files or folders. Large files need enough space on the receiving drive. Extracting folders needs additional space. For chat attachments, File relay accepts up to 16 items per batch and shares a 1 GiB staging budget across the workspace.
+- **Cancel a direct paste.** On the receiving computer, hover over the progress ring around Mo or the progress indicator at the top of the screen when Mo is off. Select × for that task. Files already saved remain. The final save can be too far along to cancel.
+- **If copying fails, copy again.** An online peer that got the failure notice can intercept one recognized paste shortcut for up to 10 seconds in the same workspace if its clipboard has not changed. Menu paste, disconnection, an older version or a missed notice can leave previous content available. Verify the selection before pasting.
+
+- **Try File relay.** Use the same version on both computers. Copy a small test file and paste once into a folder in Finder or File Explorer. For a chat or email attachment, paste once to prepare the file. When the relay bubble says it is ready, check the recipient and paste again or drag the batch from the bubble. Some apps upload attachments as soon as you add them. Use a blank test conversation and stop at the preview.
+- **Drag into a chat.** If the app accepts the file directly, stop after one preview. If you see **Release to prepare files**, releasing in that same window can start a transfer to the receiving computer when the app has not taken the file. Press Esc before releasing to cancel. Wait for the bubble to become ready, verify the conversation and drag from the bubble into the input area. You can reopen **File relay** from the menu bar or tray.
+- **Missing attachment?** Check the target before retrying. In **Connection & diagnostics**, check **Last file drop** on the receiving computer. If you see a blocked cursor without a prompt, try copying and pasting a harmless sample into a folder. Avoid password, payment and other sensitive windows. Some custom controls cannot be identified.
 - **Start at login** is off by default. Set it on each computer in **Settings → General**. The app can reconnect to paired devices in the background. Look for the menu bar or tray icon after signing in.
 - **Upgrade** after transfers finish. Keep the old package, quit the old copy and install under the same system account. Check versions, pairing, permissions and layout. If the login item still points to the old path, verify the installed copy before choosing **Use this version**.
 - **Uninstall** keeps local preferences and pairings. Revoke trust in the app first if needed. On Mac, turn off Start at login, quit and move the app to Trash. On Windows, use Installed apps.
 
 ## When something goes wrong
+
+**Before you select Copy log**, check clipboard sharing. The summary replaces your local clipboard and can sync as ordinary text to eligible computers. For a local copy, select **Next copy stays here** immediately beforehand or pause clipboard sharing. **Copied** confirms the local write only. Do not paste the summary into a public issue. See [diagnostic privacy](PRIVACY.md#diagnostics-and-feedback).
+
+**Pointer feels uneven?** On both computers, open **Connection & diagnostics → Pointer movement**. Compatible pairs can use encrypted UDP for pointer motion when no keys or buttons are held. If UDP is unavailable, MouseRoam uses TCP automatically. Leave firewall settings in place. Probe times do not measure the delay you see on screen.
+
+**Other display dark or locked?** An edge crossing can request a display wake. Wake sleeping computers locally. Unlock Windows locally. On a Mac, unlock locally by default. A separately enabled [Mac lock-screen option](PRIVACY.md#lock-screen-input) lets a trusted keyboard reach a locked session after local approval. Only type if you can verify the system prompt and focus. Then move back inside the edge and cross again.
 
 **Mac lost input access?** Stop switching and check Devices. Restore Input Monitoring and Accessibility for the installed MacInput, recheck, then quit and reopen if needed. Move away from the edge before testing both directions. Permission loss does not require pairing again. Only confirm a new pairing after verifying both devices when the app reports an unusable pairing.
 

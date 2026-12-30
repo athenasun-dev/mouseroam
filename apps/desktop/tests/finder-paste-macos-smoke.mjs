@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createFileJobs } from '../file-jobs.mjs';
@@ -60,10 +61,54 @@ if (process.argv[2] === '--resolve') {
     } else {
       assert.equal(readFileSync(join(directory, 'Finder 空文件.txt'), 'utf8'), contents[1]);
       console.log('PASS: Finder shortcut routing into TLS batch delivery, correct folder, focus change and local clipboard priority');
+      await verifyRepeat();
     }
   } finally {
     receiver.stop();
     sender.stop();
     server.close();
+  }
+}
+
+// Keep the original POST outstanding while the fixture releases and presses
+// the shortcut again. Only synthetic state and an isolated pasteboard are used.
+async function verifyRepeat() {
+  const root = mkdtempSync(join(directory, 'repeat-'));
+  const id = 'b'.repeat(32);
+  let posts = 0, pending;
+  writeFileSync(join(root, 'A.txt'), 'local');
+  writeFileSync(join(root, 'mode'), 'normal');
+  const stub = createServer(async (request, response) => {
+    const mode = readFileSync(join(root, 'mode'), 'utf8');
+    if (request.url === '/native-finder-paste') {
+      if (mode === 'cancel' && pending) {
+        assert.equal(posts, 1);
+        pending.writeHead(204).end();
+        pending = undefined;
+      }
+      if (mode === 'other-space') response.setHeader('X-MR-Generation', 'other');
+      if (mode === 'late') await new Promise(resolve => setTimeout(resolve, 140));
+      return response.end(JSON.stringify({ enabled: mode !== 'disabled', blocked: mode === 'blocked',
+        id: mode === 'other-selection' ? 'c'.repeat(32) : mode === 'expired' ? null : id }));
+    }
+    assert.equal(request.url, '/paste-file-clipboard');
+    let input = '';
+    for await (const chunk of request) input += chunk;
+    assert.deepEqual(JSON.parse(input), { id, directory: root });
+    assert.equal(pending, undefined);
+    pending = response;
+    writeFileSync(join(root, 'pending'), String(++posts));
+  });
+  stub.listen(0, '127.0.0.1');
+  await once(stub, 'listening');
+  try {
+    const fixture = spawn(executable, ['--repeat', String(stub.address().port), root], { stdio: 'inherit' });
+    const [code] = await once(fixture, 'exit');
+    assert.equal(code, 0);
+    assert.equal(posts, 2);
+    console.log('PASS: Finder paste repeat suppression, changed targets, selection, workspace, cancellation, retry and new local copy');
+  } finally {
+    stub.close();
+    stub.closeAllConnections();
   }
 }

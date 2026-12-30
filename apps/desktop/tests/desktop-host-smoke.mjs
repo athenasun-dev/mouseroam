@@ -21,7 +21,7 @@ await writeFile(adapter, '#!' + process.execPath + '\n' +
   "console.error('[native-display] {\"screens\":[[0,0,1920,1080],[0,-900,1600,900]],\"mirrors\":[1,2],\"builtin\":0}');\n" +
   "const fs=require('node:fs'),watch=process.env.CROSSSCREEN_SETTINGS_FILE+'.display'; fs.watchFile(watch,{interval:50,persistent:false},()=>{try{console.error('[native-display] '+fs.readFileSync(watch,'utf8'))}catch{}});\n" +
   "const trigger=process.env.CROSSSCREEN_SETTINGS_FILE+'.input';fs.watchFile(trigger,{interval:50,persistent:false},()=>{if(!fs.existsSync(trigger))return;const key=fs.readFileSync(trigger,'utf8');console.log(key.startsWith('group-jump k')?key:'offer left 5000')});\n" +
-  "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line.startsWith('cursor-locator '))fs.writeFileSync(trigger+'.locator',line); if(line.startsWith('jump-keys '))fs.writeFileSync(trigger+'.shortcuts',line);if(line==='jump-local')console.log('offer left 5000');if(line.startsWith('edge-policy '))fs.writeFileSync(trigger+'.policy',line);if(line.startsWith('layout-spans '))fs.writeFileSync(trigger+'.spans',line);if(line.startsWith('offer '))console.log('accepted');if(line==='accepted')console.log('key 4 1');if(line==='key 4 1'){fs.writeFileSync(trigger+'.received','ok');console.log('return')}});\n" +
+  "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line.startsWith('mac-lock-control '))fs.writeFileSync(trigger+'.lock',line);if(line.startsWith('cursor-locator '))fs.writeFileSync(trigger+'.locator',line); if(line.startsWith('jump-keys '))fs.writeFileSync(trigger+'.shortcuts',line);if(line==='jump-local')console.log('offer left 5000');if(line.startsWith('edge-policy '))fs.writeFileSync(trigger+'.policy',line);if(line.startsWith('layout-spans '))fs.writeFileSync(trigger+'.spans',line);if(line.startsWith('offer ')){const state=fs.existsSync(trigger+'.gate')?fs.readFileSync(trigger+'.gate','utf8'):''; console.log(['locked','dark'].includes(state)?'return '+state:'accepted');} if(line==='return locked'||line==='return dark')console.error('[handoff-check] peer-'+ line.slice(7));if(line==='accepted')console.log('key 4 1');if(line==='key 4 1'){fs.writeFileSync(trigger+'.received','ok');console.log('return')}});\n" +
   "fs.watchFile(trigger+'.notice',{interval:50,persistent:false},()=>{if(fs.existsSync(trigger+'.notice'))console.error('[native-attachment] ready 321')});\n" +
   "fs.watchFile(trigger+'.permission',{interval:50,persistent:false},()=>{if(fs.existsSync(trigger+'.permission'))console.error('[native-diagnostic] adapter '+fs.readFileSync(trigger+'.permission','utf8'))});\n" +
   "fs.watchFile(trigger+'.animation',{interval:50,persistent:false},()=>{if(fs.existsSync(trigger+'.animation'))console.error('[native-locator] '+fs.readFileSync(trigger+'.animation','utf8'))});\n" +
@@ -232,6 +232,14 @@ try {
   await switchMonitor('3',150);
   await changeDisplays(screens,0,[1,2],125);
   console.log('PASS: two display sets with identical geometry restore different verified layout profiles');
+  if (previous === launcher) {
+    const idle = await fetch(host.url+'native-state-v7',{headers:{'X-CrossScreen-Native':'1','X-MR-Check-Clipboard':'1'}});
+    assert.equal(idle.status,200);
+    assert.match(idle.headers.get('X-MR-Idle-Clipboard'),/^[01]{3}$/);
+    assert.match(idle.headers.get('X-MR-Generation'),/^[a-f0-9-]{36}$/);
+    await idle.text();
+    console.log('PASS: empty clipboard hint travels with the current workspace generation');
+  }
   const copyText = (app, body) => fetch(new URL('native-text-clipboard', app.url), {
     method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-CrossScreen-Native': '1' }, body,
   });
@@ -250,6 +258,42 @@ try {
   const nativePost = (app, route, body) => fetch(new URL(route, app.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CrossScreen-Native': '1' }, body: JSON.stringify(body),
   });
+  const checkLockRestore = process.platform === 'darwin' && previous === launcher;
+  const lockCommand = app => readFile(app.settings+'.input.lock','utf8').catch(()=>'');
+  const localLockState = async app => {
+    const response = await fetch(app.url+'settings',{headers:{'X-CrossScreen-Native':'1'}});
+    assert.ok(response.headers.get('X-MR-Generation'));
+    const values = await response.json();
+    assert.equal('macLockBinding' in values,false);
+    return values.macLockControl;
+  };
+  const verifyLockRestore = async stage => {
+    if (!checkLockRestore) return;
+    assert.deepEqual(await localLockState(guest),{available:true,enabled:true});
+    await until(async()=>!!(await lockCommand(guest)), 'missing fresh adapter policy');
+    assert.equal(await lockCommand(guest),'mac-lock-control 1',stage);
+    assert.equal(await lockCommand(host),'mac-lock-control 0');
+    console.log('PASS: restored opt-in for the paired Mac only, '+stage);
+  };
+  if (checkLockRestore) {
+    assert.deepEqual(await localLockState(guest),{available:true,enabled:false});
+    assert.equal((await policy('macLockControl',true)).status,403);
+    assert.equal((await policy('macLockBinding','a'.repeat(64))).status,400);
+    const optIn = async (value, stamp) => fetch(guest.url+'settings', {
+      method:'POST',headers:{'Content-Type':'application/json','X-CrossScreen-Native':'1','X-MR-Generation':stamp},
+      body:JSON.stringify({key:'macLockControl',value}),
+    });
+    assert.equal((await optIn(true,'old-workspace')).status,409);
+    for (const value of [true,false,true]) {
+      const stamp=(await fetch(guest.url+'settings',{headers:{'X-CrossScreen-Native':'1'}})).headers.get('X-MR-Generation');
+      assert.equal((await optIn(value,stamp)).status,202);
+      assert.deepEqual(await localLockState(guest),{available:true,enabled:value});
+      await until(async()=>await lockCommand(guest)==='mac-lock-control '+Number(value),'local lock policy');
+      assert.equal((await localLockState(host)).enabled,false);
+      assert.notEqual(await lockCommand(host),'mac-lock-control 1');
+    }
+    console.log('PASS: opt-in native setting scoped to the trusted local Mac, no page write or policy leak');
+  }
   const locator=app=>readFile(app.settings+'.input.locator','utf8').catch(()=>'');
   const expectLocator=async value=>{
     await until(async()=>await locator(guest)==='cursor-locator '+value,'expected locator '+value);
@@ -385,6 +429,38 @@ try {
   assert.equal(await readFile(await prepared.text(),'utf8'), 'latest version after copy');
   console.log('PASS: authenticated host proxy returns the current checked file for attachment paste');
   const stamp=prepared.headers.get('X-MR-Generation');
+  if (previous === launcher) {
+    const relayID = fileHistory.split('\n')[1];
+    const relayPost = (url,body,revision=stamp) => fetch(guest.url+url,{
+      method:'POST', headers:{'X-CrossScreen-Native':'1','Content-Type':'application/json',
+        'X-MR-Generation':revision}, body:JSON.stringify(body)
+    });
+    for (const route of ['native-drag','native-drag-text','native-finder-paste','native-file-clipboard-text',
+      'native-relay-state','native-relay-press']) {
+      const snapshot=await nativeRead(route);
+      assert.equal(snapshot.status,200);
+      assert.equal(snapshot.headers.get('X-MR-Generation'),stamp);
+      if (route==='native-file-clipboard-text') assert.equal(snapshot.headers.get('X-MR-Count'),'1');
+      await snapshot.text();
+    }
+    assert.equal((await fetch(guest.url+'native-relay-state')).status,403);
+    const diagnostic = 'native-drag-diagnostic';
+    assert.equal((await nativePost(guest,diagnostic,{reason:'direct'})).status,409);
+    assert.equal((await relayPost(diagnostic,{reason:'direct'},'old')).status,409);
+    assert.equal((await relayPost(diagnostic,{reason:'unknown-target'})).status,202);
+    assert.equal((await state(guest)).dragCheck.reason,'unknown-target');
+    assert.ok(!(await state(host)).dragCheck);
+    assert.equal((await relayPost('relay-press',{id:relayID,sequence:42},'stale')).status,409);
+    assert.equal((await relayPost('relay-press',{id:relayID,sequence:42})).status,202);
+    assert.equal((await (await nativeRead('native-relay-press')).json())[0].id,relayID);
+    const received=await relayPost('relay-clipboard',{id:relayID});
+    assert.equal(received.status,200);
+    assert.equal(received.headers.get('X-MR-Generation'),stamp);
+    assert.equal(await readFile(await received.text(),'utf8'),'latest version after copy');
+    assert.equal(await (await nativeRead('native-relay-state')).text(),relayID+' ready 100');
+    assert.equal((await relayPost('cancel-relay',{id:relayID})).status,202);
+    console.log('PASS: authenticated relay through desktop proxy, generation, press, verified receipt and dismissal');
+  }
   const report = (generation,data={reason:'excluded'}) => fetch(guest.url+'native-paste-check',{
     method:'POST', headers:{'X-CrossScreen-Native':'1','Content-Type':'application/json',
       ...(generation && {'X-MR-Generation':generation})}, body:JSON.stringify(data)
@@ -448,9 +524,12 @@ try {
   await animate(host,'local','completed');
   assert.notEqual((await state(host)).connection,'online');
   await writeFile(guest.settings+'.input.locator','');
+  // Only a command from the new adapter may satisfy the restart check.
+  if (checkLockRestore) await writeFile(guest.settings+'.input.lock','');
   guest = await start('guest');
   await Promise.all([owner(host,'local'),owner(guest,'peer')]);
   await sameTrust();
+  await verifyLockRestore('normal restart');
   await expectLocator('1 siamese');
   assert.equal((await state(guest)).cursorLocator,undefined);
   assert.equal((await state(host)).cursorLocator.source,'local');
@@ -471,6 +550,16 @@ try {
   await until(async()=>/^jump-keys 1 1343 [0-9]+$/.test(await mapped()),'missing shortcut');
   const handle=(await mapped()).split(' ').at(-1);
   const before=(await state(guest)).trial.crossings;
+  if (previous===launcher) {
+    for (const reason of ['locked','dark']) {
+      await writeFile(host.settings+'.input.gate',reason);
+      await writeFile(guest.settings+'.input',reason);
+      await until(async()=> (await state(guest)).handoffCheck?.reason==='peer-'+reason,'dual missing '+reason);
+      assert.equal((await state(guest)).trial.crossings,before);
+    }
+    await writeFile(host.settings+'.input.gate','unlocked');
+    console.log('PASS: authenticated dual session forwards lock and display refusals without granting control');
+  }
   await writeFile(guest.settings+'.input','group-jump k'+handle);
   await until(async()=> (await state(guest)).trial.crossings>before,'shortcut did not reach authenticated peer');
   assert.equal((await setJump(null)).status,202);
@@ -491,9 +580,11 @@ try {
   await historyEntry(guest,text);
   await guest.stop();
   await host.stop();
+  if (checkLockRestore) await writeFile(guest.settings+'.input.lock','');
   host = await start('host',true);
   guest = await start('guest',true);
   await Promise.all([owner(host,'peer'),owner(guest,'local')]);
+  await verifyLockRestore('login restart');
   await Promise.all([layoutReady(host,'left',125),layoutReady(guest,'right',-125)]);
   assert.equal((await state(guest)).clipboardHistory.entries.length,0);
   await sameTrust();
@@ -513,6 +604,7 @@ try {
     const home=await workspace(app);
     assert.ok(home.locked && home.reason.includes('锁定'));
     await writeFile(app.settings+'.input.locator','');
+    if (checkLockRestore) await writeFile(app.settings+'.input.lock','');
     assert.equal((await apply('select',{id:'default',generation:home.generation})).status,204);
     return generation;
   };
@@ -527,6 +619,7 @@ try {
   assert.equal(await language(guest),'en');
   assert.equal(await language(host),'system');
   await Promise.all([online(host),online(guest)]);
+  await verifyLockRestore('workspace return');
   await expectLocator('1 ring');
   assert.ok((await tray(true)).ok);
   await expectLocator('1 siamese');

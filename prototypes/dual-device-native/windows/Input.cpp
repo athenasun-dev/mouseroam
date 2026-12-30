@@ -7,8 +7,10 @@
 #include <wtsapi32.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
@@ -24,6 +26,24 @@
 #include "../../../apps/desktop/native/windows/CursorLocator.hpp"
 
 namespace {
+// GUID_SESSION_DISPLAY_STATUS, scoped to this interactive session.
+constexpr GUID sessionDisplayStatus{0x2b84c20e,0xad23,0x4ddf,{0x93,0xdb,0x05,0xff,0xbd,0x7e,0xfc,0xa5}};
+
+std::optional<bool> currentSessionLock() {
+    LPWSTR buffer = nullptr;
+    DWORD bytes{};
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+            WTSSessionInfoEx, &buffer, &bytes)) return {};
+    const auto details = reinterpret_cast<const WTSINFOEXW*>(buffer);
+    std::optional<bool> locked;
+    if (details && bytes >= sizeof(WTSINFOEXW) && details->Level == 1) {
+        const auto flags = details->Data.WTSInfoExLevel1.SessionFlags;
+        if (flags == WTS_SESSIONSTATE_LOCK || flags == WTS_SESSIONSTATE_UNLOCK)
+            locked = flags == WTS_SESSIONSTATE_LOCK;
+    }
+    WTSFreeMemory(buffer);
+    return locked;
+}
 using screen_edge::Bounds;
 using screen_edge::Edge;
 using screen_edge::ForegroundAccess;
@@ -36,10 +56,17 @@ DWORD inputThread;
 HHOOK keyboardHook, mouseHook;
 std::mutex outputLock;
 std::condition_variable outputReady;
-std::deque<std::string> output;
+using MotionClock = std::chrono::steady_clock;
+struct OutputLine {
+    std::string text;
+    const char* source;
+    MotionClock::time_point queued;
+};
+std::deque<OutputLine> output;
 bool outputStopped = false;
+bool motionProbe = false;
 
-bool send(std::string line, bool bestEffort = false) {
+bool send(std::string line, bool bestEffort = false, const char* source = nullptr) {
     {
         const std::scoped_lock lock(outputLock);
         if (bestEffort && output.size() >= 64) return false;
@@ -47,7 +74,7 @@ bool send(std::string line, bool bestEffort = false) {
             if (!bestEffort) PostThreadMessageW(inputThread, WM_QUIT, 1, 0);
             return false;
         }
-        output.push_back(std::move(line));
+        output.push_back({std::move(line), source, motionProbe && source ? MotionClock::now() : MotionClock::time_point{}});
     }
     outputReady.notify_one();
     return true;
@@ -109,22 +136,7 @@ bool onInputDesktop() {
     return same;
 }
 
-// Read only the integrity RID. No process names, token contents or window
-// titles are retained. An inaccessible process isn't necessarily elevated.
-std::optional<std::uint32_t> integrityLevel(HANDLE process) {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
-    alignas(TOKEN_MANDATORY_LABEL) unsigned char buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
-    DWORD used = 0;
-    const BOOL ok = GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &used);
-    CloseHandle(token);
-    if (!ok) return {};
-    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
-    if (!sid || !IsValidSid(sid)) return {};
-    const auto count = *GetSidSubAuthorityCount(sid);
-    if (!count) return {};
-    return *GetSidSubAuthority(sid, count - 1);
-}
+using screen_edge::integrityLevel;
 
 struct DesktopAccess {
     const std::optional<std::uint32_t> self = integrityLevel(GetCurrentProcess());
@@ -453,7 +465,7 @@ struct Bridge {
     cursor_locator::Overlay locator;
     cursor_locator::ScreenTracker<Bounds> locatorScreen;
     PrecisionPad touchpad;
-    std::string dragIn, dragOut, offeredDrag;
+    std::string dragIn, dragOut, offeredDrag, receivingDragId;
     bool dragReceiving = false, dragReturned = false, dragReturnReady = false;
     bool localLocked = false, remoteLocked = false, keyboardOffer = false;
     bool localPaused = false, peerPaused = false;
@@ -529,7 +541,11 @@ struct Bridge {
     DesktopAccess access;
     std::array<screen_edge::EdgeHintProbe,4> edgeHints{};
     bool placingPointer = false, injectionFailed = false, restrictionReported = false;
-    bool hotkeyRegistered = false, desktopSuspended = false;
+    bool hotkeyRegistered = false;
+    screen_edge::DisplayGate display;
+    std::string wakingOffer;
+    ULONGLONG wakeDeadline = 0;
+    bool awaitingDesktop = false;
     bool fallbackReturning = false, cancelBeforeRelease = false;
     ULONGLONG checkDesktopAt = 0, nextAccessNotice = 0, nextRelease = 0;
     ULONGLONG shortcutFallback = 0, lastSwitchKey = 0, recheckPush = 0;
@@ -553,7 +569,21 @@ struct Bridge {
         restriction(access.foreground() == ForegroundAccess::higher ? "elevated-input" : fallback);
     }
 
-    bool inputDesktop() const { return !desktopSuspended && onInputDesktop(); }
+    bool inputDesktop() const { return !display.blocked() && onInputDesktop(); }
+
+    void requestDisplay(ULONGLONG now) {
+        if (!display.request(now)) return;
+        // Do not hold an assertion, synthesize a click or prevent future sleep.
+        if (SetThreadExecutionState(ES_DISPLAY_REQUIRED)) {
+            display.observeUntil = now + 3000;
+            std::fprintf(stderr, "[display-check] requested\n");
+        } else std::fprintf(stderr, "[display-check] failed\n");
+    }
+    void cancelWake() {
+        if (wakingOffer.empty()) return;
+        wakingOffer.clear();
+        send(display.locked ? "return locked" : "return");
+    }
 
     // Windows can acknowledge a clipped move. Check the actual pixel before
     // telling the other end that it may relinquish its pointer.
@@ -595,7 +625,7 @@ struct Bridge {
     void checkDesktop(ULONGLONG now) {
         if (now < checkDesktopAt) return;
         checkDesktopAt = now + 200;
-        const bool active = online && !localPaused && !peerPaused && !desktopSuspended;
+        const bool active = online && !localPaused && !peerPaused && !display.blocked();
         if (!active && !abandonedInput()) { enableSwitchHotkey(false); return; }
         const auto level = access.foreground();
         const bool desktop = inputDesktop();
@@ -608,6 +638,11 @@ struct Bridge {
             return;
         }
         if (level != ForegroundAccess::ordinary) return;
+        if (awaitingDesktop && !abandonedInput() && !localHeld()) {
+            awaitingDesktop = false;
+            restrictionReported = false;
+            std::fprintf(stderr, "[handoff-check] input-resumed\n");
+        }
         if (abandonedInput() && now >= nextRelease) {
             nextRelease = now + 500;
             releaseInjected();
@@ -695,7 +730,7 @@ struct Bridge {
     // timer can still see the system pointer arrive and stay at a shared
     // seam. Never hand off, clear keys or inject input from this observation.
     void checkElevatedEdge(ULONGLONG now) {
-        if (access.level != ForegroundAccess::higher || !online || desktopSuspended || pending || sending ||
+        if (access.level != ForegroundAccess::higher || !online || display.blocked() || pending || sending ||
             receivingEdge || parkingCursor || keyboardOffer || localPaused || peerPaused || localLocked ||
             layoutBlocked || policy.mode != 0 || now < cooldown || now < takeoverUntil || dragReturned ||
             !dragOut.empty() || historyHeld || pendingJump || shortcutFallback || queuedSwitchUntil) {
@@ -743,6 +778,17 @@ struct Bridge {
         return !dragOut.empty() && mousePressed[0] && !mousePressed[1] && !mousePressed[2];
     }
 
+    // Screen pinning is distinct from locking the Windows desktop. Preserve
+    // the first failing condition when more than one gate is closed.
+    const char* handoffBlock() const {
+        if (sending) return "control-sending";
+        if (pending) return "handoff-pending";
+        if (localPaused) return "local-paused";
+        if (peerPaused) return "peer-paused";
+        if (localLocked) return "control-locked";
+        return nullptr;
+    }
+
     void traceEdgeProbe(ULONGLONG now) {
         if ((!traceEdge && !managedControl) || !online || sending || receivingEdge || now < traceProbeAt) return;
         traceProbeAt = now + 180;
@@ -761,8 +807,9 @@ struct Bridge {
         const auto rawAge = lastRelativeMouse ? now - lastRelativeMouse : 99999;
         if (managedControl && touches && !pending && now >= cooldown && now >= blockedAt
                 && (hookAge < 200 || rawAge < 200)) {
+            const char* blocked = handoffBlock();
             const char* code = layoutBlocked ? "layout-mismatch"
-                : localPaused || peerPaused || localLocked || keyboardOffer ? "control-busy"
+                : blocked ? blocked : keyboardOffer ? "handoff-pending"
                 : seams && !seamAt(point, *bounds, 1) ? "no-seam"
                 : downIn(pressed) && policy.mode < 3 ? "edge-key-held"
                 : downIn(mousePressed) && !fileDragHeld() ? "edge-button-held"
@@ -850,14 +897,14 @@ struct Bridge {
         if (down) reportTyping(key, injected);
     }
 
-    void postButton(int button, bool down) {
+    void postButton(int button, bool down, ULONG_PTR tag = marker) {
         if (button < 0 || button > 2) return;
         if (down) locator.hide();
         constexpr DWORD downs[] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN};
         constexpr DWORD ups[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
         INPUT event{};
         event.type = INPUT_MOUSE;
-        event.mi.dwExtraInfo = marker;
+        event.mi.dwExtraInfo = tag;
         event.mi.dwFlags = down ? downs[button] : ups[button];
         if (down && injectionFailed) return;
         screen_edge::recordInjection(mouseInjected[button], down, input(event));
@@ -906,6 +953,7 @@ struct Bridge {
         releaseInjected();
         receivingEdge.reset();
         dragReceiving = false;
+        receivingDragId.clear();
         dragReturned = false;
         remoteLocked = false;
     }
@@ -977,7 +1025,8 @@ struct Bridge {
     }
 
     bool returnLocal(const char* reason, bool reposition = true) {
-        if (pending) {
+        // Desktop changes have a dedicated input-unavailable diagnostic.
+        if (pending && std::string_view(reason) != "Input desktop changed") {
             const auto cause = std::string_view(reason);
             const char* code = cause == "Handoff cancelled at edge" ? "source-retreat"
                 : cause == "Peer did not confirm the handoff" ? "source-timeout"
@@ -1093,6 +1142,20 @@ struct Bridge {
 
     void checkHandoffTimer() {
         const auto now = GetTickCount64();
+        if (display.observeUntil && now >= display.observeUntil) {
+            display.observeUntil = 0;
+            std::fprintf(stderr, "[display-check] unconfirmed\n");
+        }
+        if (!wakingOffer.empty()) {
+            if (now >= wakeDeadline) {
+                wakingOffer.clear();
+                std::fprintf(stderr, "[handoff-check] display-dark\n");
+                send("return dark");
+            } else if (display.screen == screen_edge::DisplayGate::Screen::On) {
+                // Run every guard again, including button state and drag identity.
+                receive(std::exchange(wakingOffer, std::string{}));
+            }
+        }
         checkDesktop(now);
         reconcile(now);
         reclaimMovedPointer();
@@ -1165,7 +1228,7 @@ struct Bridge {
     void sendMove(long dx, long dy, const char* path) {
         if (!dx && !dy) return;
         if (send("move " + std::to_string(std::clamp(dx, -9999L, 9999L)) + " "
-            + std::to_string(std::clamp(dy, -9999L, 9999L))) && traceEdge && !traceSentMove) {
+            + std::to_string(std::clamp(dy, -9999L, 9999L)), false, localLocked ? nullptr : path) && traceEdge && !traceSentMove) {
             traceSentMove = true;
             const auto now = GetTickCount64();
             std::fprintf(stderr, "[edge-trace] t=%llu first-sent=%s since-ack=%llu\n", now, path, now - traceAckAt);
@@ -1307,6 +1370,11 @@ struct Bridge {
         std::istringstream stream(line);
         std::string command;
         stream >> command;
+        if (command == "leave" || command == "reset-control" || command == "offline" ||
+            command == "recover-control") wakingOffer.clear();
+        if (command == "offline") display.observeUntil = 0;
+        if (command == "layout-block" || command == "layout-edge" || command == "layout-spans" ||
+            command == "drag-disarm" || line == "local-paused 1" || line == "peer-paused 1") cancelWake();
         if (command == "cursor-locator") {
             if (const auto skin = cursor_locator::parseSkin(line)) locator.configure(*skin);
             return;
@@ -1445,7 +1513,7 @@ struct Bridge {
             return;
         }
         if (!online) {
-            if (command == "offer") std::fprintf(stderr, "[handoff-check] control-busy\n");
+            if (command == "offer") std::fprintf(stderr, "[handoff-check] peer-offline\n");
             return;
         }
         if (command == "screen-lock") {
@@ -1476,35 +1544,21 @@ struct Bridge {
             return;
         }
         if (command == "offer") {
-            if (!inputDesktop() || abandonedInput()) {
-                restriction("input-unavailable");
-                send("return");
-                return;
-            }
             shortcutFallback = recheckPush = 0;
             if (GetTickCount64() < takeoverUntil) {
-                std::fprintf(stderr, "[handoff-check] control-busy\n");
-                send("return");
-                return;
-            }
-            if (localHeld()) {
-                reportedHeld = true;
-                std::fprintf(stderr, "[handoff-check] local-input-held\n");
-                if (access.foreground() != ForegroundAccess::ordinary) reportDenied("input-unavailable");
+                std::fprintf(stderr, "[handoff-check] takeover-guard\n");
                 send("return");
                 return;
             }
             std::string when, id;
             int fraction;
-            // Preserve the existing wire responses. Only report the local reason,
-            // never the message, coordinates or drag identifier.
             if (!(stream >> when >> fraction) || when != screen_edge::name(screen_edge::opposite(edge)) || layoutBlocked) {
                 std::fprintf(stderr, "[handoff-check] layout-mismatch\n");
                 send("return");
                 return;
             }
-            if (sending || pending || localPaused || peerPaused || localLocked) {
-                std::fprintf(stderr, "[handoff-check] control-busy\n");
+            if (const char* blocked = handoffBlock()) {
+                std::fprintf(stderr, "[handoff-check] %s\n", blocked);
                 send("return");
                 return;
             }
@@ -1520,14 +1574,47 @@ struct Bridge {
                 send("return");
                 return;
             }
+            if (display.suspended || display.detached || receivingEdge || abandonedInput()) {
+                restriction("input-unavailable");
+                send("return");
+                return;
+            }
+            const bool desktop = onInputDesktop();
+            if (!desktop || display.locked) {
+                if (auto lock = currentSessionLock()) display.locked = *lock;
+            }
+            const auto now = GetTickCount64();
+            if (display.locked) {
+                requestDisplay(now);
+                std::fprintf(stderr, "[handoff-check] desktop-locked\n");
+                send("return locked");
+                return;
+            }
+            if (!desktop) { restriction("input-unavailable"); send("return"); return; }
+            if (localHeld()) {
+                reportedHeld = true;
+                // Keep the held-input flag and elevated-window hint on one entry.
+                if (access.foreground() == ForegroundAccess::higher)
+                    restriction("local-input-held elevated");
+                else std::fprintf(stderr, "[handoff-check] local-input-held\n");
+                send("return");
+                return;
+            }
+            requestDisplay(now);
+            if (display.screen == screen_edge::DisplayGate::Screen::Off) {
+                wakingOffer = line;
+                wakeDeadline = now + 300;
+                return;
+            }
             releaseReceiver();
             receivedPoint = {position->x, position->y};
-            if (!placePointer(receivedPoint)) {
+            if (!inputDesktop() || !placePointer(receivedPoint) || !inputDesktop()) {
                 reportDenied("pointer-placement");
                 send("return");
                 return;
             }
             dragReceiving = drag;
+            receivingDragId = drag ? id : std::string{};
             physicalX = physicalY = 0;
             receivingEdge = edge;
             touchpad.listen(window);
@@ -1600,7 +1687,7 @@ struct Bridge {
             }
             locatorScreen.reset(screenAt(*position));
             dragReturned = true;
-            postButton(0, true);
+            postButton(0, true, screen_edge::dragTag(screen_edge::DragButton::Return,id));
             if (injectionFailed) {
                 std::fprintf(stderr, "[native-drag] rejected %s\n", id.c_str());
                 return;
@@ -1608,7 +1695,8 @@ struct Bridge {
             locator.show(LocatorSource::home, true);
             report("Accepted returning file drag");
         } else if (command == "return") {
-            if (pending) std::fprintf(stderr, "[handoff-check] peer-return\n");
+            if (pending) std::fprintf(stderr, "[handoff-check] %s\n",
+                line == "return locked" ? "peer-locked" : line == "return dark" ? "peer-dark" : "peer-return");
             const bool locate = returningPointer();
             const bool drag = sending && (!offeredDrag.empty() || downIn(mousePressed));
             const bool landed = restoreSource();
@@ -1657,7 +1745,14 @@ struct Bridge {
                 }
             }
             else if (command == "button") {
-                postButton(a, b != 0);
+                // The peer's held left button and matching release are the only
+                // tagged pair. Cleanup and stale events keep the generic marker.
+                ULONG_PTR tag = marker;
+                if (a == 0 && dragReceiving && !receivingDragId.empty() && receivingDragId == dragIn) {
+                    if (b == 1 && !mouseInjected[0]) tag = screen_edge::dragTag(screen_edge::DragButton::Forward,dragIn);
+                    if (b == 0 && mouseInjected[0]) tag = screen_edge::dragTag(screen_edge::DragButton::Release,dragIn);
+                }
+                postButton(a, b != 0, tag);
                 petInput("button " + std::to_string(a) + " " + std::to_string(b));
                 if (a == 0 && b == 0 && !injectionFailed) dragReceiving = false;
             }
@@ -1904,9 +1999,24 @@ LRESULT CALLBACK windowCallback(HWND window, UINT message, WPARAM first, LPARAM 
         }
     }
     if (message == WM_TIMER && first == timeoutId) bridge->checkHandoffTimer();
+    if (message == WM_POWERBROADCAST && first == PBT_POWERSETTINGCHANGE && second) {
+        const auto setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(second);
+        if (IsEqualGUID(setting->PowerSetting,sessionDisplayStatus) && setting->DataLength == sizeof(DWORD)) {
+            DWORD value{};
+            std::memcpy(&value, setting->Data, sizeof(value));
+            using Screen = screen_edge::DisplayGate::Screen;
+            if (value <= 2 && bridge->display.changed(value == 0 ? Screen::Off : value == 1 ? Screen::On : Screen::Dim, GetTickCount64()))
+                std::fprintf(stderr, "[display-check] lit\n");
+        }
+    }
     if ((message == WM_WTSSESSION_CHANGE && (first == WTS_SESSION_UNLOCK || first == WTS_CONSOLE_CONNECT)) ||
         (message == WM_POWERBROADCAST && first == PBT_APMRESUMEAUTOMATIC)) {
-        bridge->desktopSuspended = false;
+        if (message == WM_POWERBROADCAST) bridge->display.suspended = false;
+        else if (first == WTS_CONSOLE_CONNECT) bridge->display.detached = false;
+        else bridge->display.locked = false;
+        if (first != WTS_SESSION_UNLOCK || message != WM_WTSSESSION_CHANGE)
+            if (auto lock = currentSessionLock()) bridge->display.locked = *lock;
+        bridge->awaitingDesktop = true;
         bridge->checkDesktopAt = 0;
         bridge->locatorScreen.reset();
         bridge->nextCheck = 0;
@@ -1914,9 +2024,16 @@ LRESULT CALLBACK windowCallback(HWND window, UINT message, WPARAM first, LPARAM 
     }
     if ((message == WM_WTSSESSION_CHANGE && (first == WTS_SESSION_LOCK || first == WTS_CONSOLE_DISCONNECT)) ||
         (message == WM_POWERBROADCAST && first == PBT_APMSUSPEND)) {
-        bridge->desktopSuspended = true;
+        if (message == WM_POWERBROADCAST) {
+            bridge->display.suspended = true;
+            bridge->display.observeUntil = 0;
+            bridge->display.screen = screen_edge::DisplayGate::Screen::Unknown;
+        } else if (first == WTS_SESSION_LOCK) bridge->display.locked = true;
+        else bridge->display.detached = true;
+        bridge->cancelWake();
         bridge->enableSwitchHotkey(false);
-        bridge->returnLocal("Desktop session suspended", false);
+        if (bridge->pending || bridge->sending || bridge->receivingEdge || bridge->dragReturned)
+            bridge->returnLocal("Desktop session suspended", false);
     }
     return DefWindowProcW(window, message, first, second);
 }
@@ -1943,6 +2060,8 @@ int main(int argc, char** argv) {
     const RAWINPUTDEVICE relativeMouse{0x01, 0x02, RIDEV_INPUTSINK, state.window};
     if (!RegisterRawInputDevices(&relativeMouse, 1, sizeof(relativeMouse))) report("Raw mouse input unavailable; using cursor movement");
     WTSRegisterSessionNotification(state.window, NOTIFY_FOR_THIS_SESSION);
+    state.display.locked = currentSessionLock().value_or(false);
+    const auto powerNotice = RegisterPowerSettingNotification(state.window, &sessionDisplayStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
     SetTimer(state.window, timeoutId, 50, nullptr);
     keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardCallback, cls.hInstance, 0);
     const auto keyboardError = keyboardHook ? ERROR_SUCCESS : GetLastError();
@@ -1955,15 +2074,51 @@ int main(int argc, char** argv) {
         return 3;
     }
     state.locator.initialize();
+    wchar_t probe[2]{};
+    motionProbe = GetEnvironmentVariableW(L"MOUSEROAM_MOTION_STATS", probe, 2) == 1 && probe[0] == L'1';
     std::thread writer([] {
+        auto reportAt = MotionClock::now() + std::chrono::seconds(2);
+        int raw = 0, hook = 0, fallback = 0, depth = 0;
+        long long waitUs = 0, writeUs = 0;
+        const auto micros = [](auto span) -> long long {
+            return std::chrono::duration_cast<std::chrono::microseconds>(span).count();
+        };
         for (;;) {
             std::unique_lock lock(outputLock);
             outputReady.wait(lock, [] { return !output.empty() || outputStopped; });
             if (output.empty()) return;
+            const int queued = static_cast<int>(output.size());
             auto line = std::move(output.front());
             output.pop_front();
+            // Flush immediately. Only pack moves already waiting in order;
+            // no sampling tick and no crossing a button or session boundary.
+            std::string packet = std::move(line.text);
+            packet += '\n';
+            int count = 1;
+            while (line.source && !output.empty() && count < 16 && output.front().source == line.source) {
+                packet += output.front().text;
+                packet += '\n';
+                output.pop_front();
+                ++count;
+            }
             lock.unlock();
-            std::cout << line << std::endl;
+            const bool sample = motionProbe && line.source;
+            const auto started = sample ? MotionClock::now() : MotionClock::time_point{};
+            std::cout << packet << std::flush;
+            if (!sample) continue;
+            const auto now = MotionClock::now();
+            if (!std::strcmp(line.source, "raw")) raw += count;
+            else if (!std::strcmp(line.source, "hook-fallback")) fallback += count;
+            else if (!std::strcmp(line.source, "hook")) hook += count;
+            depth = std::max(depth, queued);
+            waitUs = std::max(waitUs, micros(started - line.queued));
+            writeUs = std::max(writeUs, micros(now - started));
+            if (now >= reportAt) {
+                std::fprintf(stderr, "[motion-stats] win %d %d %d %d %lld %lld\n", raw, hook, fallback, depth, waitUs, writeUs);
+                reportAt = now + std::chrono::seconds(2);
+                raw = hook = fallback = depth = 0;
+                waitUs = writeUs = 0;
+            }
         }
     });
     std::thread([] {
@@ -1993,6 +2148,7 @@ int main(int argc, char** argv) {
     UnhookWindowsHookEx(keyboardHook);
     UnhookWindowsHookEx(mouseHook);
     state.locator.shutdown();
+    if (powerNotice) UnregisterPowerSettingNotification(powerNotice);
     WTSUnRegisterSessionNotification(state.window);
     {
         const std::scoped_lock lock(outputLock);

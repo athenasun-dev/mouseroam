@@ -6,8 +6,11 @@ import {lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rmdir, unlink,
 import {tmpdir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {validateFileDescriptor} from './file-receipt.mjs';
+import {checkCommittedFolder} from './folder-transfer.mjs';
 
 const budget = 1024 ** 3;
+// Ordinary saves never consume this per-workspace relay budget.
+export const exceedsAttachmentLimit = (count, size) => count > 16 || size > budget;
 const lifetime = 24 * 60 * 60 * 1000;
 const failure = reason => Object.assign(new Error('Attachment unavailable'), {reason});
 const identity = s => [s.dev, s.ino, s.birthtimeNs].join(':');
@@ -46,13 +49,20 @@ async function directory(path, expected) {
   return s;
 }
 
-async function checkedFile(path, item) {
+async function checkedFile(path, item, retire = false) {
   validateFileDescriptor(item, budget);
   const file = join(path, item.name);
   const s = await inspect(file);
+  if (item.ctime && String(s.ctimeNs) !== item.ctime) throw failure('destination');
+  if (item.folder === true) {
+    if (!s.isDirectory() || !/^[a-f0-9]{64}$/.test(item.stamp)) throw failure('destination');
+    await checkCommittedFolder(file, item.stamp, retire);
+    return file;
+  }
   if (!s.isFile() || s.nlink !== 1n || Number(s.size) !== item.size || stamp(s) !== item.stamp) {
     throw failure('destination');
   }
+  if (retire) await unlink(file);
   return file;
 }
 
@@ -62,11 +72,24 @@ async function retire(path, record) {
   await directory(path, record.directory);
   for (const item of record.files) {
     await directory(path, record.directory);
-    const file = await checkedFile(path, item).catch(()=>null);
-    if (file) await unlink(file).catch(()=>{});
+    await checkedFile(path, item, true).catch(()=>{});
   }
   await directory(path, record.directory);
   await rmdir(path);
+}
+
+// Count actual payloads, including orphaned or changed folders. Links never
+// confer permission to inspect anything beyond the workspace.
+async function payloadSize(path, depth = 0) {
+  if (depth > 35) throw failure('full');
+  let bytes = 0;
+  for (const name of await readdir(path)) {
+    const item = join(path, name), info = await inspect(item);
+    if (info.isFile()) bytes += Number(info.size);
+    else if (info.isDirectory()) bytes += await payloadSize(item, depth + 1);
+    if (bytes > budget) break;
+  }
+  return bytes;
 }
 
 export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} = {}) {
@@ -74,7 +97,8 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
   // The key is the local, live incoming selection, never a peer-supplied ID.
   // A reconnect, a second peer or a new copy cannot inherit another receipt.
   const prepared = new WeakMap();
-  let busy = false, sweeping;
+  const active = new Set();
+  let exclusive = false, sweeping, usage;
   async function root(create) {
     const path = join(await realpath(base), 'mouseroam-attachments-' + suffix);
     if (create) await mkdir(path,{mode:0o700}).catch(error=>{if(error.code!=='EEXIST')throw error;});
@@ -99,16 +123,13 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
         }
       } catch { /* Missing or changed receipts confer no cleanup authority. */ }
       count++;
-      for(const entry of await readdir(path)) {
-        const file=await inspect(join(path,entry));
-        if(file.isFile())used+=Number(file.size);
-      }
+      used += await payloadSize(path);
     }
     return {used,count};
   }
 
   async function prune() {
-    if (busy || sweeping) return;
+    if (active.size || sweeping) return;
     sweeping=root(false).then(sweep).catch(()=>{});
     try { await sweeping; } finally { sweeping=undefined; }
   }
@@ -123,18 +144,33 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
     return times.every((t,i)=>t===entry.times[i]) ? paths : null;
   }
 
-  async function prepare(descriptors, receive, current, selection) {
-    if (busy) throw failure('busy');
-    if (!Array.isArray(descriptors) || !descriptors.length || descriptors.length>16) throw failure('source');
-    let size=0;
+  async function verified(selection) {
+    const entry = prepared.get(selection);
+    if (!entry) return null;
+    try { return await reuse(await root(false), entry); }
+    catch { return null; }
+  }
+
+  async function prepare(descriptors, receive, current, selection, {relay = false, progress} = {}) {
+    if (exclusive || active.size >= (relay ? 2 : 1) || active.has(selection)) throw failure('busy');
+    if (!Array.isArray(descriptors) || !descriptors.length) throw failure('source');
+    if (descriptors.length>16) throw failure('limit');
+    let size=0, deferred=0;
     for(const file of descriptors) {
+      if (file?.size > budget - size) throw failure('limit');
       validateFileDescriptor(file,budget);
-      if(file.folder)throw failure('source');
+      if(file.folder) {
+        if (!relay || file.folder !== true || (file.size && file.size < 6)) throw failure('source');
+        if (!file.size) deferred++;
+      }
       size+=file.size;
     }
-    if(size>budget) throw failure('full');
-    busy=true;
-    let path,record,draining,markerStamp;
+    const minimum = size + 6 * deferred;
+    if(minimum>budget) throw failure('limit');
+    const key = selection ?? {};
+    active.add(key);
+    exclusive = !relay;
+    let path,record,draining,markerStamp,quota,reserved=0;
     try {
       if (sweeping) await sweeping;
       if (!current()) throw failure('cancelled');
@@ -146,16 +182,55 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
         if (paths) return paths;
         prepared.delete(selection);
       }
-      const {used,count}=await sweep(parent);
-      if (used+size>budget || count>=128) throw failure('full');
+      // All concurrent jobs share one baseline. Admission and expansion of
+      // reservations must be synchronous, including deferred folder offers.
+      usage ??= sweep(parent);
+      const available = await usage;
+      if (available.used+minimum>budget || available.count>=128) throw failure('full');
       if (!current()) throw failure('cancelled');
+      quota=available;
+      quota.used+=minimum;
+      quota.count++;
+      reserved=minimum;
       path=await mkdtemp(join(parent,'job-'));
       const info=await directory(path);
       const {dev,ino}=await lstat(path);
       record={directory:identity(info),files:[]};
+      let accepted, completed=0, lastUpdate=0;
+      let total = deferred ? undefined : size;
       const target = {
         current,
         pinned:{path,dev,ino},
+        reserve(offer, remaining) {
+          if (!current()) throw failure('cancelled');
+          const expected = descriptors[record.files.length];
+          if (!expected || offer.name !== expected.name || !!offer.folder !== !!expected.folder ||
+              (expected.folder && !expected.size ? offer.size < 6 : offer.size !== expected.size)) throw failure('source');
+          if (offer.size > budget) throw failure('limit');
+          validateFileDescriptor(offer,budget);
+          if (accepted && (accepted.size !== offer.size || accepted.sha256 !== offer.sha256)) throw failure('source');
+          const bytes = remaining ?? (total === undefined ? offer.size : total-completed);
+          const requested = bytes + completed;
+          if (!Number.isSafeInteger(requested) || bytes < offer.size || requested < minimum ||
+              (total !== undefined && total !== requested) ||
+              (record.files.length + 1 === descriptors.length && bytes !== offer.size)) throw failure('source');
+          if (requested > budget) throw failure('limit');
+          if (quota.used + requested - reserved > budget) throw failure('full');
+          quota.used += requested - reserved;
+          total = reserved = requested;
+          if (!accepted) {
+            accepted = offer;
+            progress?.(completed, total);
+          }
+        },
+        progress(bytes) {
+          if (!progress || !accepted) return;
+          const tick = now();
+          if (bytes === accepted.size || tick - lastUpdate >= 150) {
+            lastUpdate = tick;
+            progress(completed + bytes, total);
+          }
+        },
         started() {
           const {promise,resolve}=Promise.withResolvers();
           draining=promise;
@@ -163,21 +238,28 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
         },
         // The final stamp is bound to the verified receiving handle.
         stored(receipt,stat) {
+          const expected = descriptors[record.files.length];
           if (dirname(receipt.path)!==path || !stat.isFile() || Number(stat.size)!==receipt.bytes
-              || descriptors[record.files.length]?.size!==receipt.bytes) throw failure('destination');
-          record.files.push({name:basename(receipt.path),size:receipt.bytes,stamp:stamp(stat)});
+              || (accepted ?? expected)?.size!==receipt.bytes || Boolean(expected?.folder)!==Boolean(receipt.folderStamp)
+              || (expected?.folder && !accepted)) throw failure('destination');
+          const item = {name:basename(receipt.path),size:receipt.bytes};
+          if (expected.folder) record.files.push({...item,folder:true,stamp:receipt.folderStamp});
+          else record.files.push({...item,stamp:stamp(stat)});
+          completed += receipt.bytes;
+          accepted = undefined;
         },
       };
       if (!current()) throw failure('cancelled');
       await receive(target);
-      if (!current() || record.files.length!==descriptors.length) throw failure('cancelled');
+      if (!current() || record.files.length!==descriptors.length || completed!==total) throw failure('cancelled');
       await directory(path,record.directory);
       const paths=await Promise.all(record.files.map(item=>checkedFile(path,item)));
       if (new Set(paths).size!==paths.length || Buffer.byteLength(paths.join('\0'))>128*1024) throw failure('destination');
+      const times=await Promise.all(paths.map(async file=>(await inspect(file)).ctimeNs));
+      record.files.forEach((item,index)=>{item.ctime=String(times[index]);});
       record.expires=now()+lifetime;
       await writeFile(path+'.json',JSON.stringify(record),{flag:'wx',mode:0o600});
       markerStamp=stamp(await inspect(path+'.json'));
-      const times=await Promise.all(paths.map(async file=>(await inspect(file)).ctimeNs));
       if (!current()) throw failure('cancelled');
       if (selection) prepared.set(selection,{path,record,markerStamp,times});
       return paths;
@@ -189,14 +271,22 @@ export function createAttachmentCache(scope, {base = tmpdir(), now = Date.now} =
       if (record) {
         try {
           await retire(path,record);
+          quota.used -= reserved;
+          quota.count--;
           if (markerStamp && markerStamp===stamp(await inspect(path+'.json'))) await unlink(path+'.json');
         } catch {
           if (!markerStamp) await writeFile(path+'.json',JSON.stringify({...record,expires:0}),
             {flag:'wx',mode:0o600}).catch(()=>{});
         }
+      } else if (quota && !path) {
+        quota.used -= reserved;
+        quota.count--;
       }
       throw error;
-    } finally { busy=false; }
+    } finally {
+      active.delete(key);
+      if (!active.size) { exclusive=false; usage=undefined; }
+    }
   }
-  return {prepare,prune};
+  return {prepare,prune,verified};
 }

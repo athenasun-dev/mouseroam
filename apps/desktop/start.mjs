@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { deviceShortcuts } from './device-shortcuts.mjs';
+import { notePointerMotion } from './file-channel.mjs';
 import { desktopGroup } from './desktop-group.mjs';
 import { createInputRecovery } from './input-recovery.mjs';
 import { spawn, execFileSync as readHardware } from 'node:child_process';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { openStatusServer } from './status-server.mjs';
 import { createFileJobs } from './file-jobs.mjs';
+import { createFileRelay } from './file-relay.mjs';
 import { createAttachmentCache } from './attachment-cache.mjs';
 import { createTextClipboard } from './clipboard-text.mjs';
 import { createImageClipboard } from './clipboard-image.mjs';
@@ -93,6 +95,7 @@ const preferences = await openPreferences({
     }
     if (['edgePolicy','convertEditing','blockFullscreen','excludedApps'].includes(key)) applyInputPolicy();
     if (key === 'cursorLocator' || key === 'petVisible' || key === 'petSkin') applyCursorLocator();
+    if (key === 'macLockBinding') applyLockControl();
     if (group?.active() && (key.includes('Clipboard') || key==='clipboardHistoryCapacity' || key==='receiveDirectory')) group.settings();
     if (/^(?:text|image|file)Clipboard$/.test(key)) {
       announcedClipboardFilters();
@@ -180,6 +183,8 @@ try {
   diagnostics.record('pairing','invalid');
 }
 if (auto && !fingerprint && !managed) diagnostics.record('pairing', 'invalid');
+const fileRelay = createFileRelay(attachmentCache, () => !stopping && !replacing && trustPhase === 'trusted');
+setInterval(fileRelay.sweep, 1000).unref();
 let trustPhase = fingerprint ? await preferences.trust(trustKey(credentials)) : lockedPair ? "unavailable" : null;
 const trustState = (remote) => ({
   phase: credentials?.pending && !relayOnline && trustPhase === 'trusted' ? null : trustPhase, remote,
@@ -334,6 +339,26 @@ function sendAdapter(line) {
   if (child?.connected) child.send({ type: 'input:local', line }, () => {});
 }
 
+// Local opt-in belongs to this workspace and pairing. The transport still
+// authorizes each sender and enforces its control permission independently.
+function lockBinding() {
+  return platform === 'mac' && managed && !stopping && !replacing && trustPhase === 'trusted'
+    && credentials && !credentials.pending ? trustKey(credentials) : null;
+}
+function lockControlState() {
+  const binding = lockBinding();
+  return { available: !!binding, enabled: !!binding && preferences.read().macLockBinding === binding };
+}
+function applyLockControl() {
+  if (platform === 'mac') sendAdapter('mac-lock-control ' + Number(lockControlState().enabled));
+}
+async function setLockControl(enabled) {
+  const binding = lockBinding();
+  if (enabled && (!binding || await preferences.trust(binding) !== 'trusted' || binding !== lockBinding()))
+    throw connectionError('trust-restricted');
+  return preferences.set('macLockBinding', enabled ? binding : null);
+}
+
 function applyCursorLocator() {
   const { cursorLocator, petVisible, petSkin } = preferences.read();
   if (cursorLocator === false) return sendAdapter('cursor-locator 0');
@@ -418,6 +443,7 @@ function createEndpoints(address) {
       clipboardEnabled: current.fileClipboard,
       allowClipboardSend: () => clipboardFilters('file').send && peerClipboardFilters.file !== false,
       allowClipboardReceive: () => clipboardFilters('file').receive,
+      onCopyFailure() { textClipboard.clearIncoming(); imageClipboard?.clearIncoming(); },
       onClipboard(direction, item) {
         if (direction === 'peer') { textClipboard.clearIncoming(); imageClipboard?.clearIncoming(); }
         clipboardHistory.remember('file', direction, item);
@@ -476,6 +502,7 @@ async function revokeTrust(remote = false) {
     throw connectionError('busy');
   }
   trustPhase = 'revoking';
+  applyLockControl();
   status?.publishTrust(trustState(remote));
   if (remote) disconnectRevoked(false);
   try {
@@ -483,6 +510,7 @@ async function revokeTrust(remote = false) {
   } catch (error) {
     const persisted = await preferences.trust(trustKey(credentials));
     trustPhase = peerWithdrewTrust || persisted !== 'trusted' ? 'unavailable' : 'trusted';
+    applyLockControl();
     status?.publishTrust(trustState(peerWithdrewTrust));
     if (trustPhase === 'unavailable') disconnectRevoked(false);
     throw error;
@@ -507,15 +535,17 @@ async function connectTo(endpoint, scanController) {
       child.kill();
       await ended;
     }
-    if (stopping || trustPhase !== 'trusted') return;
-    process.exitCode = 0;
-    diagnostics.setEndpoint(endpoint.address);
-    status?.publishJoin('connecting');
-    launchRelay(endpoint.address, String(endpoint.port));
-    rediscoverAfterDisconnect();
   } finally {
     replacing = false;
   }
+  // Only the old relay is being retired. The new adapter reads the current
+  // pairing's lock policy synchronously at launch, before its first offer.
+  if (stopping || trustPhase !== 'trusted') return;
+  process.exitCode = 0;
+  diagnostics.setEndpoint(endpoint.address);
+  status?.publishJoin('connecting');
+  launchRelay(endpoint.address, String(endpoint.port));
+  rediscoverAfterDisconnect();
 }
 
 async function discover(recovering = false) {
@@ -639,6 +669,7 @@ const pairing = managed && isServicePort(initialPort) ? createPairing({
 try {
   const defaultPort = edge && platform !== 'desktop' ? 43872 : 0;
   status = await openStatusServer({ access, shortcuts, platform, role, edge, port: Number(process.env.CROSSSCREEN_STATUS_PORT ?? defaultPort),
+    lockControl: platform === 'mac' && managed ? {read:lockControlState, set:setLockControl} : undefined,
     textClipboard, clipboardHistory, changeClipboardMode, suppressCopy, group:()=>group, readImageClipboard: () => group?.active() ? group.images : imageClipboard, diagnostics, preferences, layout: editableLayout, joinSession, trust, pairing, controller,
     recordBinding: active => sendAdapter(historyCommand(preferences.read().historyBinding,keyboardForm,active)),
     openPermission: platform === 'mac' ? async (category) => {
@@ -647,10 +678,25 @@ try {
       const [code] = await once(opener, 'close');
       if (code !== 0) throw connectionError('permission');
     } : undefined,
+    readRelay(presses) { return presses ? fileRelay.presses() : fileRelay.states(); },
     readDrag() { return (group?.active()?group.jobs():jobs)?.nativePreview() ?? null; },
     readClipboard() { if (group?.active()) return group.files(); return jobs?.clipboardState() ?? { enabled: false, file: null }; },
     fileCommand(route, payload, signal) {
       const targetJobs = () => group?.active()?group.jobs(route,payload?.id):dualJobs();
+      if (route === '/cancel-relay') return fileRelay.cancel(payload.id);
+      if (['/relay-press','/relay-clipboard','/relay-drag'].includes(route)) {
+        if (controller?.isPrepared()) throw connectionError('busy');
+        if (route === '/relay-press') return fileRelay.press(payload, targetJobs());
+        const source = targetJobs();
+        if (route === '/relay-drag' && platform === 'mac') {
+          // Check again at admission. A cancellation can race the native
+          // target check. A retry of a previously reserved batch has no preview.
+          const preview = source?.nativePreview();
+          if (preview?.id === payload.id && preview.handoff &&
+              !['physical','remote'].includes(preview.release)) throw connectionError('source');
+        }
+        return fileRelay.prepare(payload.id, route === '/relay-drag' ? 'drag' : 'clipboard', source, signal);
+      }
       const jobs = targetJobs();
       if (route === '/reveal-received') {
         const directory = receivedLocations.get(payload?.id);
@@ -688,7 +734,7 @@ try {
         });
       }
       if (group?.active() && route === '/copy-file-clipboard') {
-        return group.copyFiles(payload.paths ?? (payload.path ? [payload.path] : null));
+        return group.copyFiles(payload.paths ?? (payload.path ? [payload.path] : null), payload.failure);
       }
       if (!jobs) throw Object.assign(new Error('pairing material unavailable'), { reason: 'offline' });
       if (controller?.isPrepared() && ['/transfer/retry', '/paste-file-clipboard', '/paste-attachment-clipboard', '/send-file',
@@ -696,9 +742,11 @@ try {
       if (route === '/transfer/retry') return jobs.retry(payload?.id, payload?.directory, payload?.retryReceipt);
       if (route === '/file-clipboard-setting') return preferences.set('fileClipboard', payload?.enabled).then(() => ({ enabled: payload.enabled }));
       if (route === '/copy-file-clipboard') {
-        return payload?.paths === undefined ? jobs.copyClipboard(payload?.path) : jobs.copyClipboardBatch(payload.paths);
+        return payload?.paths === undefined ? jobs.copyClipboard(payload?.path)
+          : jobs.copyClipboardBatch(payload.paths, false, undefined, payload.failure);
       }
-      if (route === '/paste-file-clipboard') return jobs.pasteClipboard(payload?.id, payload?.directory);
+      if (route === '/paste-file-clipboard')
+        return jobs.pasteClipboard(payload?.id, payload?.directory, undefined, { waitForCompletion:true });
       if (route === '/paste-attachment-clipboard') {
         return jobs.prepareAttachment(payload.id, attachmentCache, signal,
           () => !stopping && !replacing && trustPhase==='trusted' && targetJobs()===jobs);
@@ -880,6 +928,7 @@ function launchRelay(hostAddress, servicePort) {
   });
   applyInputPolicy(null);
   applyCursorLocator();
+  applyLockControl();
   worker.send({type:'access:control',enabled:permissions().control},()=>{});
   sendAdapter(historyCommand(preferences.read().historyBinding,keyboardForm));
   shortcuts.update(true);
@@ -922,6 +971,24 @@ function launchRelay(hostAddress, servicePort) {
   }
   worker.on('message', (message) => {
     if (child!==worker) return;
+    if (message?.type === 'pointer:link') {
+      if (child === worker && trustPhase === 'trusted' && !stopping && !replacing) status?.recordPointerLink(message);
+      return;
+    }
+    if (message?.type === 'pointer:active') {
+      if (trustPhase === 'trusted' && !stopping && !replacing && !restrictedInput) notePointerMotion();
+      return;
+    }
+    if (message?.type === 'pointer:stats') {
+      if (trustPhase === 'trusted' && !stopping && !replacing && !restrictedInput) status?.recordMotion(message);
+      return;
+    }
+    if (message?.type === 'input:release') {
+      if (platform === 'mac' && trustPhase === 'trusted' && !stopping && !replacing && !restrictedInput) {
+        (group?.active() ? group.jobs(undefined, message.id) : jobs)?.noteDragRelease(message);
+      }
+      return;
+    }
     if (message?.type==='input:result') {
       recovery.result(message.id,message.state);
       return;
@@ -993,6 +1060,7 @@ function launchRelay(hostAddress, servicePort) {
         if (credentials?.pending) {
           const { pending, ...confirmed } = credentials;
           credentials = confirmed;
+          applyLockControl();
           status?.publishTrust(trustState());
           void saveManagedPair(pairPath, confirmed).catch(() => {
             console.error('[desktop] 无法更新配对记录，已保留可重连的记录');

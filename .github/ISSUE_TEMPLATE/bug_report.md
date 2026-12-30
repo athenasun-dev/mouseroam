@@ -26,4 +26,4 @@ Use Computer A and Computer B. Omit real names, network addresses, codes, keys, 
 
 ### Error category, if any
 
-<!-- Use a category such as timeout, permission or unavailable. Leave out raw messages. -->
+<!-- For installation, specify DMG or EXE, first install or upgrade, and the stage (download, open, install or first launch). Give just the category, such as blocked, permission or unavailable. If blocked, stop. Keep system protections on. -->

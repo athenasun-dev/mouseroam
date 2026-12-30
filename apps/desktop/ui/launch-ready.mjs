@@ -20,6 +20,29 @@ export async function revealContent(failed = false, page = globalThis) {
   handler.postMessage('content-ready');
 }
 
+// The desktop host acknowledges one ordinary clipboard write. Never retry
+// through a second API: that could consume a one-shot privacy choice twice.
+export function copyDiagnosticText(text, page = globalThis) {
+  const handler = page.webkit?.messageHandlers?.launch ?? page.chrome?.webview;
+  if (!handler?.postMessage || typeof text !== 'string' || text.length > 8192 ||
+      text.includes('\0') || !text.includes('\n') || !text.startsWith('MouseRoam v')) return Promise.resolve(false);
+  const id = Array.from(page.crypto.getRandomValues(new Uint8Array(8)),
+    n => n.toString(16).padStart(2, '0')).join('');
+  return new Promise(resolve => {
+    const event = 'mouseroam-diagnostic-copy';
+    const reply = ({detail}) => { if (detail?.id === id) finish(detail.ok === true); };
+    function finish(ok) {
+      page.clearTimeout(timer);
+      page.removeEventListener(event, reply);
+      resolve(ok);
+    }
+    const timer = page.setTimeout(() => finish(false), 3000);
+    page.addEventListener(event, reply);
+    try { handler.postMessage('diagnostic-copy:' + id + ':' + text); }
+    catch { finish(false); }
+  });
+}
+
 // Login is per system user. Only the app window owns the registration and
 // reports its state. Never fall back to a workspace preference or a local URL.
 export function loginItemBridge(render, page = globalThis) {

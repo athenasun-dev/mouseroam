@@ -16,7 +16,14 @@ import { makeIdentity } from '../pairing.mjs';
 const worker = process.env.CROSSSCREEN_TEST_START ?? fileURLToPath(new URL('../start.mjs', import.meta.url));
 const root = await realpath(await mkdtemp(join(tmpdir(), 'mouseroam-review-attachments-')));
 const adapter = join(root, 'adapter.mjs');
-await writeFile(adapter, "console.log('ready');process.stdin.resume();\n");
+await writeFile(adapter, `
+  import {watchFile,readFileSync} from 'node:fs';
+  const signal = process.env.HOME + '/test-release';
+  watchFile(signal,{interval:20,persistent:false},item=>{
+    if (item.size) console.error('[native-drag] '+readFileSync(signal,'utf8'));
+  });
+  console.log('ready');process.stdin.resume();
+`);
 const loop = '127.0.0.1';
 const reservation = createServer().listen(0, loop);
 await once(reservation, 'listening');
@@ -62,7 +69,9 @@ async function start(role) {
   };
   workers.add(stop);
   let buffer = '', url;
+  let leaked = false;
   child.stderr.setEncoding('utf8').on('data', chunk => {
+    if (chunk.includes('[native-drag] released') || chunk.includes('-12345')) leaked=true;
     if (!url) {
       buffer = (buffer + chunk).slice(-4096);
       url = /\[desktop\] (http:\/\/127\.0\.0\.1:\d+\/)/.exec(buffer)?.[1];
@@ -83,7 +92,7 @@ async function start(role) {
   const copyText = text => request('native-text-clipboard', {
     method: 'POST', headers: { ...auth, ...native, 'Content-Type': 'text/plain; charset=utf-8' }, body: text,
   });
-  return { child, temp, home, inbox, post, copyText, state: () => get('snapshot'),
+  return { child, temp, home, inbox, post, copyText, get, leaked:()=>leaked, read: route => request(route, {headers:{...auth,...native}}), state: () => get('snapshot'),
     selection: async () => (await get('native-file-clipboard')).file };
 }
 
@@ -224,12 +233,71 @@ try {
     assert.equal(await readFile(join(dest,basename(folder),'inner','item.txt'),'utf8'),content);
     if(files.length>1)assert.deepEqual(await readFile(join(dest,basename(doc.path))),doc.bytes);
   }
-  console.log('PASS: mixed and folder-only clipboard walks begin at paste, folders never become chat attachments');
+  console.log('PASS: mixed and folder-only clipboard walks begin at paste, legacy endpoint rejects folders');
   const mutable = await sample(guest, 'last.txt', Buffer.from('before'));
   const changed = await copy(guest, host, [doc, mutable]);
   await writeFile(mutable.path, 'after modification');
   await denied(await host.post(paste, { id: changed }));
   console.log('PASS: stale IDs, withdrawn selections, folders and modified last item release no partial paths');
+
+  // Simulate a macOS shortcut arriving ahead of the pet process. A second
+  // selection, then text, must not revoke the two explicit claims.
+  const a = await copy(guest, host, [doc]);
+  await denied(await host.post('relay-press',{id:a,sequence:1,extra:true}),400);
+  await denied(await host.post('relay-clipboard',{id:a},{Origin:'https://example.invalid'}),403);
+  assert.equal((await host.post('relay-press',{id:a,sequence:1})).status,202);
+  const notices = await host.get('native-relay-press');
+  assert.equal(notices[0].id,a);
+  assert.equal(notices[0].sequence,1);
+  assert.deepEqual(await host.get('native-relay-press'),[]);
+  const relayFolder = await mkdtemp(join(guest.home,'project-'));
+  await writeFile(join(relayFolder,'notes.txt'),'folder contents');
+  const b = await copy(guest,host,[doc,{path:relayFolder}]);
+  assert.equal((await host.read('native-file-clipboard-text')).headers.get('x-mr-count'),'2');
+  assert.equal((await host.post('relay-press',{id:b,sequence:2})).status,202);
+  assert.equal((await guest.copyText('keep text')).status,202);
+  await until(async () => !(await host.selection()),'text did not supersede clipboard');
+  const [replyA,replyB] = await Promise.all([a,b].map(id=>host.post('relay-clipboard',{id})));
+  assert.equal(replyA.status,200);
+  assert.equal(replyB.status,200);
+  const pathA = await replyA.text();
+  const pathsB = (await replyB.text()).split('\0');
+  assert.deepEqual(await readFile(pathA),doc.bytes);
+  assert.deepEqual(await readFile(pathsB[0]),doc.bytes);
+  assert.equal(await readFile(join(pathsB[1],'notes.txt'),'utf8'),'folder contents');
+  assert.equal(await host.selection(),null);
+  assert.equal(await (await host.post('relay-clipboard',{id:a})).text(),pathA);
+  assert.match(await (await host.read('native-relay-state')).text(),new RegExp(a+' ready 100'));
+  for (const id of [a,b]) assert.equal((await host.post('cancel-relay',{id})).status,202);
+  assert.equal(await (await host.read('native-relay-state')).text(),'');
+  assert.deepEqual(await readFile(pathA),doc.bytes);
+  const back = await sample(host,'feedback.txt',Buffer.from('drag'));
+  const preview = await host.post('preview-drag',{path:back.path});
+  assert.equal(preview.status,202);
+  const {id:drop} = await preview.json();
+  await until(async ()=>(await guest.get('native-drag'))?.id===drop,'missing drag preview');
+  await denied(await guest.post('relay-clipboard',{id:drop}));
+  await verified(await guest.post('relay-drag',{id:drop}),guest,[back]);
+  assert.equal(await guest.get('native-drag'),null);
+  assert.equal((await guest.post('cancel-relay',{id:drop})).status,202);
+  console.log('PASS: two pinned selections, later text, concurrent mixed folder transfer, reverse drag, cancellation');
+
+  if (process.platform === 'darwin') {
+    const edge = await host.post('preview-edge-drag',{path:back.path});
+    assert.equal(edge.status,202);
+    const {id} = await edge.json();
+    await until(async ()=>(await guest.get('native-drag'))?.id===id,'no handoff');
+    assert.equal((await guest.post('arm-drag',{id})).status,202);
+    await denied(await guest.post('relay-drag',{id}),400);
+    await writeFile(join(guest.home,'test-release'),'released '+id+' remote -12345 66');
+    await until(async ()=>(await guest.get('native-drag'))?.releaseX===-12345,'missing local release');
+    assert.ok(!guest.leaked());
+    assert.ok(!JSON.stringify(await guest.state()).includes('-12345'));
+    await verified(await guest.post('relay-drag',{id}),guest,[back]);
+    assert.equal(await guest.get('native-drag'),null);
+    assert.equal((await guest.post('cancel-relay',{id})).status,202);
+    console.log('PASS: signed release coordinates via local adapter IPC, verified single delivery, no public status or log leakage');
+  }
 
   const parallel = await copy(guest, host, [doc]);
   const replies = await Promise.all([host.post(paste, { id: parallel }), host.post(paste, { id: parallel })]);

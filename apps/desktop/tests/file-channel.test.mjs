@@ -10,7 +10,34 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { acceptClipboardImage, connectResumableFile, listenResumableFile, prepareNativeDrop, sendCommittedFile } from '../file-channel.mjs';
+import { acceptClipboardImage, connectResumableFile, fileWaitMs, fileWindow, listenResumableFile, prepareNativeDrop, sendCommittedFile } from '../file-channel.mjs';
+
+test('motion bounds file flight immediately, preserves propagation time and recovers when idle', () => {
+  let active=false, time=0;
+  const flow=fileWindow(()=>active,()=>time);
+  assert.equal(flow.limit(),2);
+  for (let i=0;i<25;i++) { time+=42; flow.acknowledge(flow.limit(),42); }
+  assert.equal(flow.limit(),96);
+  active=true;
+  assert.equal(flow.limit(),2);
+  for (let i=0;i<15;i++) flow.acknowledge(flow.limit(),46);
+  assert.equal(flow.limit(),32);
+  for (let i=0;i<7;i++) flow.acknowledge(flow.limit(),310);
+  assert.equal(flow.limit(),1);
+  active=false;
+  for (let i=0;i<16;i++) flow.acknowledge(flow.limit(),10);
+  assert.ok(flow.limit()>32);
+});
+
+test('a partial round of feedback cannot grow the file window', () => {
+  const flow=fileWindow(()=>true);
+  flow.acknowledge(1,6);
+  assert.equal(flow.limit(),2);
+  flow.acknowledge(1,8);
+  assert.equal(flow.limit(),3);
+  flow.acknowledge(3,50);
+  assert.equal(flow.limit(),1);
+});
 
 test('cancellation before native confirmation prevents opening a file listener', async () => {
   const drop = prepareNativeDrop({ offer: { name: 'sample.txt' } });
@@ -18,9 +45,12 @@ test('cancellation before native confirmation prevents opening a file listener',
   await assert.rejects(drop.confirm(), { name: 'AbortError' });
 });
 
-for (const guestReceives of [true, false]) {
-  test(`resumes confirmed blocks after dropping the ${guestReceives ? 'download' : 'upload'} TCP connection`,
-    { timeout: 15000 }, async () => {
+for (const guestReceives of [true, false]) for (const scenario of ['once','separate','no-progress']) {
+  test(`resumes confirmed blocks on ${guestReceives ? 'download' : 'upload'}: ${scenario}`,
+    { timeout: 15000 }, async t => {
+      const now=Date.now;
+      let elapsed=0;
+      t.mock.method(Date,'now',()=>now()+elapsed);
       const directory = await mkdtemp(join(tmpdir(), 'crossscreen-resume-'));
       const pairDirectory = join(directory, 'pair');
       const relay = fileURLToPath(new URL('../../../prototypes/dual-device-native/relay/peer.mjs', import.meta.url));
@@ -29,7 +59,8 @@ for (const guestReceives of [true, false]) {
       const guest = JSON.parse(await readFile(join(pairDirectory, 'guest.json')));
       const address = '127.0.0.1';
       const ticket = randomBytes(16).toString('hex');
-      const bytes = randomBytes(800000);
+      const block=256*1024;
+      const bytes = randomBytes(scenario==='once' ? 800000 : 8*block);
       const name = '续传样本.bin';
       const offer = { name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
       const abort = new AbortController();
@@ -42,9 +73,12 @@ for (const guestReceives of [true, false]) {
       const edges = [];
       let phase = 'client';
       const receive = { ...options, directory, progress(offset) {
-        if (checkpoint === undefined) {
+        if (checkpoint === undefined && (scenario==='once' || offset===3*block)) {
           firstStage = readdirSync(directory).find(name => name !== 'pair');
           checkpoint = offset;
+          for (const socket of sockets) socket.destroy();
+        } else if (scenario==='separate' && connections===2 && offset===6*block) {
+          elapsed+=31_000;
           for (const socket of sockets) socket.destroy();
         } else if (!resumedStage && offset > checkpoint) {
           resumedStage = readdirSync(directory).find(name => name !== 'pair');
@@ -52,6 +86,11 @@ for (const guestReceives of [true, false]) {
       } };
       const send = { ...options, async verifySource() {},
         async read(position, length) {
+          // Authentication and a valid repeated offset are not new payload.
+          if (scenario==='no-progress' && connections===2) {
+            elapsed+=31_000;
+            for (const socket of sockets) socket.destroy();
+          }
           reads.push(position);
           return bytes.subarray(position, position + length);
         },
@@ -75,10 +114,24 @@ for (const guestReceives of [true, false]) {
           bridge.once('error', reject);
           bridge.listen(0, address, resolve);
         });
-        const sent = await connectResumableFile({ ...(guestReceives ? receive : send), pair: guest, port: bridge.address().port });
+        const connecting = connectResumableFile({ ...(guestReceives ? receive : send), pair: guest, port: bridge.address().port });
+        if (scenario==='no-progress') {
+          await assert.rejects(connecting);
+          assert.equal(connections,2);
+          assert.ok(elapsed>=31_000);
+          abort.abort();
+          await assert.rejects(listener.result);
+          assert.deepEqual(await readdir(directory),['pair']);
+          return;
+        }
+        const sent = await connecting;
         phase = 'listener';
         const stored = await listener.result;
-        assert.equal(connections, 2);
+        assert.equal(connections, scenario==='separate'?3:2);
+        if (scenario==='separate') {
+          assert.equal(elapsed,31_000);
+          assert.ok(reads.includes(6*block));
+        }
         assert.match(firstStage, /^\.mouseroam-incoming-.+$/);
         assert.equal(resumedStage, firstStage);
         assert.ok(checkpoint > 0 && checkpoint < bytes.length);
@@ -212,4 +265,25 @@ test('dedicated TLS channel opens the body after authorization and acknowledges 
   } finally {
     abort.abort();
   }
+});
+
+test('a new file starts with two slices and uses the interactive budget through warmup', () => {
+  let time = 0, moving = false;
+  const flow = fileWindow(() => moving, () => time);
+  assert.equal(flow.limit(), 2);
+  for (let i=0; i<25; i++) { time += 10; flow.acknowledge(flow.limit(), 10); }
+  assert.equal(flow.limit(), 32);
+  time = 500;
+  flow.acknowledge(flow.limit(), 10);
+  assert.ok(flow.limit() > 32);
+  moving = true;
+  assert.equal(flow.limit(), 2);
+  flow.acknowledge(2, 85);
+  assert.equal(flow.limit(), 1);
+});
+
+test('silent peer preparation and folder extraction get bounded size-aware timers', () => {
+  assert.equal(fileWaitMs(0), 300_000);
+  assert.ok(fileWaitMs(10 * 1024 ** 3) > fileWaitMs(3 * 1024 ** 3));
+  assert.equal(fileWaitMs(Number.MAX_SAFE_INTEGER), 0x7fffffff);
 });

@@ -86,8 +86,9 @@ final class FileClipboard {
     private var selectionCount: Int?
     var attachmentNotice: ((String) -> Void)?
     var attachmentHintLocation: (() -> String)?
+    var relay: ((String, String, Int, Bool, Int, String?) -> Void)?
     var canPrepare: Bool {
-        online && state.enabled && state.file != nil && state.file?.folder != true && !pasting
+        online && state.enabled && state.file != nil && (relay != nil || state.file?.folder != true) && !pasting
             && selectionCount == board.changeCount
     }
     var clipboardRevision: Int { board.changeCount }
@@ -182,6 +183,11 @@ final class FileClipboard {
     func prepareAttachment() {
         guard canPrepare, let selection = state.file, let count = selectionCount else { return }
         let generation = workspaceGeneration
+        if let relay {
+            guard (selection.count ?? 1) <= 16 else { attachmentNotice?("attachment-limit"); return }
+            relay(selection.id, selection.name, selection.count ?? 1, selection.folder == true, count, generation)
+            return
+        }
         let epoch = attachmentEpoch
         pasting = true
         refreshMenu()
@@ -215,6 +221,13 @@ final class FileClipboard {
                 self.menuResult(self.board.changeCount == count ? "failed" : "changed", generation: generation)
             }
         }
+    }
+
+    func relayPublished(_ revision: Int, generation: String?) {
+        guard generation == workspaceGeneration, board.changeCount == revision else { return }
+        changeCount = revision
+        selectionCount = nil
+        refreshMenu()
     }
 
     func toggle() {
@@ -360,9 +373,29 @@ final class FileClipboard {
             }
             if state.enabled {
                 guard board.changeCount == count, online, !Task.isCancelled, !changingSetting else { return }
-                let paths = (1...16).contains(files.count) ? try? JSONEncoder().encode(["paths": files.map(\.path)]) : nil
-                let payload = paths.flatMap { $0.count <= 32768 ? $0 : nil } ?? Data("{\"paths\":null}".utf8)
-                _ = try? await commands.run("copy-file-clipboard", json: payload, generation: generation)
+                let payload: Data
+                if !shareable || !hasFiles {
+                    payload = Data(#"{"paths":null}"#.utf8)
+                } else if files.count > 64 || (board.pasteboardItems?.count ?? 0) > 64 {
+                    payload = Data(#"{"paths":[],"failure":"limit"}"#.utf8)
+                } else if files.isEmpty || files.count != board.pasteboardItems?.count {
+                    payload = Data(#"{"paths":[],"failure":"source"}"#.utf8)
+                } else {
+                    let paths = try? JSONEncoder().encode(["paths": files.map(\.path)])
+                    payload = paths.flatMap { $0.count <= 256 * 1024 ? $0 : nil }
+                        ?? Data(#"{"paths":[],"failure":"limit"}"#.utf8)
+                }
+                guard board.changeCount == count else { changeCount = previous; return }
+                do {
+                    _ = try await commands.run("copy-file-clipboard", json: payload, generation: generation)
+                } catch {
+                    // A disconnect or an ordinary clipboard clear is not a file error.
+                    if let failure = error as? LocalFileCommands.FileFailure, shareable, hasFiles,
+                       board.changeCount == count, online, !Task.isCancelled, !changingSetting,
+                       state.enabled, generation == workspaceGeneration {
+                        attachmentNotice?(failure == .limit ? "limit" : "source")
+                    }
+                }
             }
         } else if let remoteImage, remoteImage != lastRemoteImage {
             await applyImage(remoteImage, count: count, generation: generation)
@@ -423,8 +456,11 @@ final class FileClipboard {
                 refreshMenu()
             }
             do {
-                _ = try await commands.run("paste-file-clipboard", body: ["id": selection.id, "directory": directory.path], timeout: 310, generation: generation)
+                _ = try await commands.run("paste-file-clipboard", body: ["id": selection.id, "directory": directory.path], timeout: LocalFileCommands.transferTimeout, generation: generation)
+            } catch LocalFileCommands.FileFailure.space {
+                if online, workspaceGeneration == generation { attachmentNotice?("space") }
             } catch {
+                guard online, workspaceGeneration == generation else { return }
                 showFailure(mrText("文件未保存。请确认对侧仍在线、文件未更改，并检查目标目录权限。"))
             }
         }
@@ -435,5 +471,222 @@ final class FileClipboard {
         alert.messageText = mrText("跨屏文件剪贴板")
         alert.informativeText = message
         alert.runModal()
+    }
+}
+
+/// Direct Finder pastes never own a relay batch or change the pasteboard.
+/// Keep the entire information surface click-through. Only the small close
+/// buttons get input, each in a nonactivating panel tied to one job.
+@MainActor
+final class PasteProgressBubble: NSView {
+    private final class CloseButton: NSButton {
+        let id: String
+        init(id: String) {
+            self.id = id
+            super.init(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
+            isBordered = false
+            title = "×"
+            font = .systemFont(ofSize: 20, weight: .medium)
+            contentTintColor = .darkGray
+            toolTip = mrText("取消传输")
+            setAccessibilityLabel(mrText("取消传输"))
+        }
+        required init?(coder: NSCoder) { nil }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 1 { super.mouseDown(with: event) }
+        }
+    }
+
+    private let commands: LocalFileCommands
+    private var panel: PetPanel?
+    private var buttons: [String: PetPanel] = [:]
+    private var generation: String?
+    private var pending: Set<String> = []
+    private var confirmed: Set<String> = []
+    private(set) var tasks: [PasteTask] = []
+    private(set) var notice: String?
+    private var noticeUntil: TimeInterval = 0
+    private var expandedUntil: TimeInterval = 0
+    private var expanded = false
+    private var rowHeight: CGFloat = 56
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    init(commands: LocalFileCommands) {
+        self.commands = commands
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    func receive(_ incoming: [PasteTask], generation: String?, stopped: Bool) {
+        guard !incoming.isEmpty || !tasks.isEmpty || notice != nil || !pending.isEmpty || !confirmed.isEmpty else { return }
+        if stopped || generation != self.generation {
+            hide()
+            pending.removeAll()
+            confirmed.removeAll()
+            notice = nil
+        }
+        self.generation = generation
+        var ids = Set<String>()
+        let current = stopped ? [] : incoming.prefix(8).filter { $0.valid && ids.insert($0.id).inserted }
+        confirmed.formIntersection(ids)
+        let next = current.filter { !confirmed.contains($0.id) }
+        if next != tasks { tasks = next; needsDisplay = true }
+    }
+
+    static var unlocked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true else { return false }
+        return session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    @objc private func cancelPress(_ button: CloseButton) {
+        guard Self.unlocked, buttons[button.id]?.contentView === button else { return }
+        cancel(id: button.id)
+    }
+
+    func cancel(id: String) {
+        guard tasks.contains(where: { $0.id == id }), pending.insert(id).inserted else { return }
+        buttons.removeValue(forKey: id)?.orderOut(nil)
+        needsDisplay = true
+        Task { [weak self, commands, generation] in
+            let result = try? await commands.run("cancel-paste", body: ["id": id], timeout: 3, generation: generation)
+            guard let self, generation == self.generation, self.pending.remove(id) != nil else { return }
+            if result != nil {
+                if self.tasks.contains(where: { $0.id == id }) {
+                    self.confirmed.insert(id)
+                    self.tasks.removeAll { $0.id == id }
+                }
+                self.notice = mrText("已取消")
+            } else {
+                guard self.tasks.contains(where: { $0.id == id }) else { return }
+                self.notice = mrText("未能取消，请重试。")
+            }
+            self.noticeUntil = self.now + 1.4
+            self.needsDisplay = true
+        }
+    }
+
+    private func makePanel(_ view: NSView) -> PetPanel {
+        let window = PetPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hidesOnDeactivate = false
+        window.hasShadow = view === self
+        window.ignoresMouseEvents = view === self
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        window.contentView = view
+        return window
+    }
+
+    private func hide() {
+        if panel?.isVisible == true { panel?.orderOut(nil) }
+        for button in buttons.values { button.orderOut(nil) }
+        buttons.removeAll()
+        expandedUntil = 0
+        expanded = false
+    }
+
+    func update(pet: (NSScreen) -> NSRect?, avoiding relay: NSRect?) {
+        guard !tasks.isEmpty || notice != nil || panel?.isVisible == true else { return }
+        let time = now
+        if notice != nil && time >= noticeUntil { notice = nil; needsDisplay = true }
+        let pointer = NSEvent.mouseLocation
+        guard !tasks.isEmpty || notice != nil,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
+              else { hide(); return }
+        let area = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let anchor = pet(screen)
+        let inPanel = panel?.isVisible == true && panel?.frame.contains(pointer) == true
+        if inPanel || anchor?.contains(pointer) == true { expandedUntil = time + 0.32 }
+        expanded = !tasks.isEmpty && time < expandedUntil
+        if !expanded, anchor != nil, notice == nil { hide(); return }
+        guard Self.unlocked else { hide(); return }
+        let frame = placement(in: area, anchor: anchor, avoiding: relay, expanded: expanded)
+        if panel == nil { setFrameSize(frame.size); panel = makePanel(self) }
+        guard let panel else { return }
+        if panel.frame != frame { panel.setFrame(frame, display: false); needsDisplay = true }
+        if !panel.isVisible { panel.orderFrontRegardless(); needsDisplay = true }
+        let active = expanded ? tasks.filter { !pending.contains($0.id) } : []
+        for (id, window) in buttons where !active.contains(where: { $0.id == id }) {
+            window.orderOut(nil)
+            buttons[id] = nil
+        }
+        for (index, task) in tasks.enumerated() where expanded && !pending.contains(task.id) {
+            let target = NSRect(x: frame.maxX - 38, y: frame.maxY - (CGFloat(index) + 0.5) * rowHeight - 14,
+                                width: 28, height: 28)
+            if buttons[task.id]?.frame == target { continue }
+            // A moved row invalidates an in-flight mouse down, even when
+            // another job takes exactly the same screen coordinates.
+            buttons[task.id]?.orderOut(nil)
+            let close = CloseButton(id: task.id)
+            close.target = self
+            close.action = #selector(cancelPress(_:))
+            let window = makePanel(close)
+            buttons[task.id] = window
+            window.setFrame(target, display: false)
+            window.orderFrontRegardless()
+        }
+    }
+
+    func placement(in area: NSRect, anchor: NSRect?, avoiding relay: NSRect?, expanded: Bool) -> NSRect {
+        let footer: CGFloat = notice == nil ? 0 : 32
+        rowHeight = min(56, floor((area.height - footer) / CGFloat(max(1, tasks.count))))
+        let width = min(area.width, expanded ? 380 : notice != nil ? 228 : 188)
+        let height = expanded ? CGFloat(tasks.count) * rowHeight + footer : 36
+        var rect = NSRect(x: (area.midX - width / 2).rounded(), y: area.maxY - height, width: width, height: height)
+        if let anchor {
+            var nearby = rect
+            nearby.origin.x = min(area.maxX - width, max(area.minX, (anchor.midX - width / 2).rounded()))
+            nearby.origin.y = anchor.maxY + 2
+            if nearby.maxY > area.maxY { nearby.origin.y = anchor.minY - height - 2 }
+            if area.contains(nearby), relay?.intersects(nearby) != true { return nearby }
+        }
+        if let relay, relay.intersects(rect) {
+            rect.origin.y = max(area.minY, relay.minY - height - 6)
+            if relay.intersects(rect) { rect.origin.x = relay.midX < area.midX ? area.maxX - width : area.minX }
+        }
+        return rect
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 15, yRadius: 15).fill()
+        let ink = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.27, alpha: 1)
+        let accent = NSColor(srgbRed: 0.29, green: 0.30, blue: 0.79, alpha: 1)
+        func label(_ text: String, _ box: NSRect, _ color: NSColor, centered: Bool = false) {
+            let style = NSMutableParagraphStyle()
+            style.alignment = centered ? .center : .left
+            style.lineBreakMode = .byTruncatingMiddle
+            (text as NSString).draw(in: box, withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: color, .paragraphStyle: style])
+        }
+        if expanded {
+            for (index, task) in tasks.enumerated() {
+                let mid = (CGFloat(index) + 0.5) * rowHeight
+                label(task.title, NSRect(x: 14, y: mid - 19, width: bounds.width - 60, height: 18), ink)
+                label(task.details, NSRect(x: 14, y: mid + 1, width: bounds.width - 60, height: 18), accent)
+                if pending.contains(task.id) {
+                    label("…", NSRect(x: bounds.maxX - 38, y: mid - 9, width: 28, height: 18), ink, centered: true)
+                }
+                let bar = NSRect(x: 14, y: mid + rowHeight / 2 - 4, width: bounds.width - 28, height: 2)
+                accent.withAlphaComponent(0.12).setFill()
+                bar.fill()
+                if task.total > 0 {
+                    accent.setFill()
+                    NSRect(x: bar.minX, y: bar.minY, width: bar.width * min(1, CGFloat(task.bytes) / CGFloat(task.total)), height: 2).fill()
+                }
+            }
+        }
+        if let notice {
+            label(notice, NSRect(x: 8, y: bounds.maxY - 25, width: bounds.width - 16, height: 18), ink, centered: true)
+        } else if !expanded, let first = tasks.first {
+            let text = tasks.count > 1 ? mrText("文件传输中") + " × \(tasks.count)" + (first.total > 0 ? " · " + first.progress : "")
+                : first.total > 0 ? mrText("正在粘贴…") + " " + first.progress : first.progress
+            label(text, bounds.insetBy(dx: 8, dy: 9), accent, centered: true)
+        }
     }
 }

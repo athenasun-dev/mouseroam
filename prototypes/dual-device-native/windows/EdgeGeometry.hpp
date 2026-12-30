@@ -7,8 +7,47 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace screen_edge {
+
+// Power, console attachment and session lock are independent. In particular,
+// a resume event is not an unlock. Keep display requests one-shot.
+struct DisplayGate {
+    enum class Screen { Unknown, Off, On, Dim };
+    Screen screen = Screen::Unknown;
+    bool locked = false, suspended = false, detached = false;
+    std::uint64_t nextRequest = 0, observeUntil = 0;
+    bool blocked() const { return locked || suspended || detached; }
+    bool request(std::uint64_t now) {
+        if (suspended || detached || screen == Screen::On || now < nextRequest) return false;
+        nextRequest = now + 3000;
+        return true;
+    }
+    bool changed(Screen value, std::uint64_t now) {
+        screen = value;
+        if (value != Screen::On) return false;
+        const bool woke = observeUntil && now <= observeUntil;
+        observeUntil = 0;
+        return woke;
+    }
+};
+
+// Correlate the input adapter's button with the pet's current handoff.
+// The tag is a stale-event filter. The authenticated offer still owns the
+// full ID, the workspace and the right to receive any file data.
+enum class DragButton : std::uint32_t { Forward = 0x46000000, Return = 0x52000000, Release = 0x55000000 };
+inline std::uintptr_t dragTag(DragButton button, std::string_view id) {
+    if (id.size()!=32) return 0;
+    std::uint32_t stamp=0;
+    for (const auto c:id) stamp=stamp*31+static_cast<unsigned char>(c);
+    return static_cast<std::uint32_t>(button) | (stamp & 0x00ffffff);
+}
 
 // Rate-limit only the local animation hint, never the control stream.
 struct LocalPetActivity {
@@ -190,6 +229,26 @@ struct LocalRepairs {
 
 // A zero from GetAsyncKeyState may mean that Windows denied the query.
 // Such a sample must never count as evidence of a physical key-up.
+#ifdef _WIN32
+// Read only the integrity RID. No process names, token contents or window
+// titles are retained. An inaccessible process isn't necessarily elevated.
+inline std::optional<std::uint32_t> integrityLevel(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+    alignas(TOKEN_MANDATORY_LABEL) unsigned char buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+    DWORD used = 0;
+    const BOOL ok = GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &used);
+    CloseHandle(token);
+    if (!ok) return {};
+    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+    if (!sid || !IsValidSid(sid)) return {};
+    const auto count = *GetSidSubAuthorityCount(sid);
+    if (!count) return {};
+    return *GetSidSubAuthority(sid, count - 1);
+}
+
+#endif
+
 enum class ForegroundAccess { ordinary, higher, unknown };
 inline ForegroundAccess compareIntegrity(std::optional<std::uint32_t> self,
                                         std::optional<std::uint32_t> front) {

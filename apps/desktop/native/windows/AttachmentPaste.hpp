@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -62,7 +63,7 @@ inline bool eligibleKey(bool injected, std::uintptr_t tag) {
 }
 
 // Treat auto-repeat as part of the first press even when the download
-// finishes before V comes up. A new press after release is native Ctrl+V.
+// finishes before V comes up. Re-evaluate each new press after release.
 struct PasteKey {
     bool down = false;
     bool consumed = false;
@@ -142,19 +143,94 @@ struct Selection {
     std::string id;
     std::wstring space;
     std::uint32_t sequence;
+    std::uint64_t warningUntil=0;
     bool operator==(const Selection&) const = default;
 };
 inline bool allowed(const Selection& ticket, const Selection& current, bool active) {
-    return active && ticket.sequence != 0 && ticket.id.size() == 32 && ticket == current &&
+    return active && !ticket.warningUntil && ticket.sequence != 0 && ticket.id.size() == 32 && ticket == current &&
         ticket.id.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
-enum class Route { System, Folder, Prepare };
+// A second press during a folder download must neither start another
+// request nor paste the stale local CF_HDROP. Fail open on any uncertainty.
+template<class Target>
+bool sameFolderPaste(const Selection& original, const Target& destination,
+                     const std::optional<Target>& resolved, const std::optional<Selection>& current,
+                     std::uint32_t sequence, std::uint64_t sampled, std::uint64_t now, bool active) {
+    return !original.space.empty() && sampled && now>=sampled && now-sampled<=330 && resolved && *resolved==destination &&
+        current && original.sequence==sequence && allowed(original,*current,active);
+}
+
+// A rejected copy replaces the old remote offer. The marker cannot be
+// pasted, published to CF_HDROP or used to prepare a file transfer.
+struct FailedCopy {
+    std::string lastId, reason;
+    std::optional<Selection> ticket;
+
+    void observe(std::string_view value,const std::wstring& space,std::uint32_t sequence,
+                 std::uint64_t now,bool eligible) {
+        if (value.ends_with('\n')) value.remove_suffix(1);
+        const auto label=value.starts_with("1\n!limit ") ? "limit" : value.starts_with("1\n!source ") ? "source" : "";
+        const auto id=*label ? value.substr(value.find(' ')+1) : std::string_view{};
+        if (!*label || id.size()!=32 || id.find_first_not_of("0123456789abcdef")!=id.npos) {
+            ticket.reset();
+            return;
+        }
+        if (lastId!=id) {
+            lastId=id;
+            reason=label;
+            ticket=Selection{lastId,space,sequence,now+10000};
+        }
+        if (!eligible || !sequence || (ticket && (ticket->space!=space || ticket->sequence!=sequence ||
+            now>=ticket->warningUntil))) ticket.reset();
+    }
+    std::optional<Selection> current(std::uint32_t sequence,std::uint64_t now) const {
+        if (ticket && sequence && sequence==ticket->sequence && now<ticket->warningUntil) return ticket;
+        return {};
+    }
+};
+
+inline constexpr std::uint64_t maxTransferBytes=(1ULL<<53)-1;
+inline std::optional<std::uint64_t> transferSize(std::string_view value) {
+    if (value.empty()) return {};
+    std::uint64_t bytes{};
+    const auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),bytes);
+    if (error!=std::errc{} || end!=value.data()+value.size() || bytes>maxTransferBytes) return {};
+    return bytes;
+}
+inline constexpr unsigned maxTransferItems=64;
+inline constexpr std::size_t pathListLimit=256*1024;
+template<class Encode> std::string pathList(unsigned count,bool copy,Encode encode) {
+    const auto failure=[&](bool limit) -> std::string {
+        if (!copy) return {};
+        return limit ? R"({"paths":[],"failure":"limit"})" : R"({"paths":[],"failure":"source"})";
+    };
+    if (!count || count>maxTransferItems) return failure(count>maxTransferItems);
+    std::string body=R"({"paths":[)";
+    for (unsigned i=0;i<count;++i) {
+        const auto value=encode(i);
+        if (value.empty()) return failure(false);
+        if (i) body.push_back(',');
+        if (body.size()+value.size()+2>pathListLimit) return failure(true);
+        body+=value;
+    }
+    return body+"]}";
+}
+inline bool attachmentLimit(std::uint64_t bytes,unsigned count) {
+    return bytes>(1ULL<<30) || count>16;
+}
+
+enum class Route { System, Folder, Prepare, Warning };
 
 // A pending file consumes the first shortcut outside a verified shell folder.
 // Once published as CF_HDROP, the new sequence always falls through to Windows.
 inline Route shortcutRoute(bool freshFolder, const std::optional<Selection>& offer,
-                           std::uint32_t sequence, bool excluded) {
+                           std::uint32_t sequence, bool excluded,std::uint64_t now=0) {
+    if (offer && offer->warningUntil) {
+        if ((!freshFolder && excluded) || !sequence || offer->sequence!=sequence || now>=offer->warningUntil)
+            return Route::System;
+        return Route::Warning;
+    }
     if (freshFolder) return Route::Folder;
     if (excluded || !offer || !sequence || offer->sequence!=sequence) return Route::System;
     return Route::Prepare;

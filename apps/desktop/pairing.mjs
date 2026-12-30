@@ -8,7 +8,6 @@ import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { dirname } from 'node:path';
 import tls from 'node:tls';
-import * as opaque from '@serenity-kit/opaque';
 import { isLocalIPv4, isServicePort } from './discovery.mjs';
 
 const hostName = 'cross-screen-prototype';
@@ -142,7 +141,7 @@ export function createPairing({ role, address, port, publish, commit, prepare, a
   let attempts = [];
   const sockets = new Set();
 
-  async function answer(socket, pair, serverSetup, registrationRecord, issued) {
+  async function answer(socket, pair, opaque, serverSetup, registrationRecord, issued) {
     const expired = () => issued !== generation || nowMs() >= expiresAt;
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
@@ -211,7 +210,11 @@ export function createPairing({ role, address, port, publish, commit, prepare, a
       update('starting');
       try {
         if (!isLocalIPv4(address, true) || !isServicePort(port)) throw failure('invalid-endpoint');
+        // An already-paired startup needs no registration runtime. Load it
+        // only on the existing listener / join paths, before using the wire.
+        const opaque = await import('@serenity-kit/opaque');
         await opaque.ready;
+        if (closed || active()) return;
         let record;
         rotate = () => {
           if (committing) throw failure('busy');
@@ -235,7 +238,7 @@ export function createPairing({ role, address, port, publish, commit, prepare, a
         const pair = hostIdentity ?? await makeIdentity();
         if (closed || active()) return;
         const server = tls.createServer({ ...pair, minVersion: 'TLSv1.3', handshakeTimeout: timeout },
-          (socket) => void answer(socket, pair, record.serverSetup, record.registrationRecord, record.issued));
+          (socket) => void answer(socket, pair, opaque, record.serverSetup, record.registrationRecord, record.issued));
         server.maxConnections = 12;
         listener = server;
         const ready = once(server, 'listening');
@@ -267,6 +270,7 @@ export function createPairing({ role, address, port, publish, commit, prepare, a
     let secured = false;
     let candidate;
     try {
+      const opaque = await import('@serenity-kit/opaque');
       await opaque.ready;
       controller.signal.throwIfAborted();
       // The bootstrap certificate becomes trusted only after OPAQUE proves this TLS channel.

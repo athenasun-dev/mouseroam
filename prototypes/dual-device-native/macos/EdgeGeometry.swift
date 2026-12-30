@@ -312,6 +312,19 @@ struct SourceCursor {
     }
 }
 
+// A forwarded Windows drag ends with a peer button frame. If the Mac
+// controls Windows and brings a selection home, the up is physical here.
+// The tag links the initial injected down to the preview on the edge panel.
+// It is never sufficient to prove release: that requires the full ticket.
+enum DragOrigin: String, CaseIterable {
+    case remote, physical
+
+    func downTag(_ ticket: String) -> Int64? {
+        guard ticket.utf8.count == 32, let bits = Int64(ticket.prefix(11), radix: 16), bits >= 0 else { return nil }
+        return (bits << 16) | (self == .remote ? 0x4d52 : 0x4d50)
+    }
+}
+
 // Watch only a left button already held during file handoff. A missed tap-up
 // needs an observed physical press followed by two consecutive up samples.
 struct DragRelease {

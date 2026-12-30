@@ -232,6 +232,12 @@
                 <button id="login-retry" type="button" hidden>重试</button>
               </div>
             </div>
+            <div id="mac-lock-setting" hidden>
+              <label for="mac-lock-control">允许已信任设备在锁屏时控制</label>
+              <input id="mac-lock-control" type="checkbox" role="switch" disabled aria-describedby="mac-lock-note mac-lock-state">
+              <p id="mac-lock-note" class="supporting-copy">仅限当前工作空间内有控制权限的设备。开启时需在这台 Mac 上验证身份。锁屏后仍需你手动解锁。</p>
+              <p id="mac-lock-state" class="supporting-copy" role="status"></p>
+            </div>
           </details>
           <details id="about">
             <summary>关于 MouseRoam</summary>
@@ -241,7 +247,7 @@
             </div>
             <img src="/mo.png" width="76" height="76" alt="">
             <h2>MouseRoam</h2>
-            <p>版本 <span data-app-version>v2.1.0-rc.7</span></p>
+            <p>版本 <span data-app-version>v2.2.0-dev.11</span></p>
             <p>在局域网内共享键鼠、剪贴板和文件。</p>
           </details>
           <section id="management" class="glass">
@@ -400,9 +406,14 @@
                   <dd id="locator-result"></dd>
                 </div>
               </dl>
+              <details id="handoff-history" hidden>
+                <summary></summary>
+                <ol></ol>
+              </details>
               <div class="diagnostic-actions">
                 <button id="guide-start" type="button">使用引导</button>
                 <button id="diagnostic-check" type="button">重新检测网络与收件目录</button>
+                <button id="diagnostic-copy" type="button" aria-live="polite" title="复制脱敏摘要，按文字剪贴板设置共享。">复制日志</button>
                 <button id="diagnostic-folder" type="button" hidden>更换收件目录</button>
                 <button id="diagnostic-manual" type="button" hidden>手动输入主机 IP</button>
                 <button id="diagnostic-permission" type="button" hidden>打开权限设置</button>

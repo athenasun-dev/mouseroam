@@ -6,6 +6,24 @@ export function workspaceHeaders(){
   return generation ? {'X-MR-Generation':generation} : {};
 }
 
+// Only advisory UI refreshes use this timer. Native input, clipboard,
+// pairing and the status stream stay connected while the page is hidden.
+export function pollVisible(refresh, page = document) {
+  let timer;
+  function sync() {
+    clearInterval(timer);
+    if (page.hidden) return;
+    refresh();
+    timer = setInterval(refresh, 2500);
+  }
+  page.addEventListener('visibilitychange', sync);
+  sync();
+  return () => {
+    page.removeEventListener('visibilitychange', sync);
+    clearInterval(timer);
+  };
+}
+
 export function mountWorkspaces(fetch) {
   const panel=document.getElementById('spaces');
   if(!panel)return;
@@ -22,9 +40,10 @@ export function mountWorkspaces(fetch) {
   switchButton.textContent=t('切换并锁定');
   hint.setAttribute('role','status');
   const message=panel.querySelector('[data-feedback]');
-  let current,busy=false;
+  let current,busy=false,reading=false;
   async function update(){
-    if(busy)return;
+    if(busy || reading)return;
+    reading=true;
     try {
       const response=await fetch('/desktop/status');
       if(!response.ok)return;
@@ -43,6 +62,7 @@ export function mountWorkspaces(fetch) {
       if(hint.textContent!==status)hint.textContent=status;
       toggle.textContent=workspace.locked?t('启用自动识别'):t('锁定当前空间');
     }catch{/* Main app handles disconnection. */}
+    finally {reading=false;}
   }
   panel.addEventListener('click',async event=>{
     const button=event.target.closest('button');
@@ -61,6 +81,7 @@ export function mountWorkspaces(fetch) {
     }catch{message.textContent=t('未能切换，请重试。');}
     finally{busy=false;}
   });
-  void update();
-  setInterval(update,2500);
+  // Even a hidden first load needs the workspace generation for writes.
+  if(document.hidden)void update();
+  pollVisible(update);
 }

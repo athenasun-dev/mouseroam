@@ -18,6 +18,7 @@ const adapter = join(root, 'adapter');
 await writeFile(adapter, '#!' + process.execPath + '\n' +
   "console.error('[native-display] {\"screens\":[[0,0,1920,1080],[0,-900,1600,900]],\"mirrors\":[1,2],\"builtin\":0}');\n" +
   "console.log('ready');\nrequire('node:readline').createInterface({input:process.stdin}).on('line',line=>{"+
+  "if(line.startsWith('mac-lock-control ')) require('node:fs').writeFileSync(require('node:path').join(process.env.MR_TEST_LAN,process.env.MR_TEST_ROLE+'.lock'),line);"+
   "if(line.startsWith('recover-control ')) console.log('input-result '+line.split(' ')[2]+' clear')});\n", { mode: 0o700 });
 let sharedPort;
 for (;;) {
@@ -142,6 +143,20 @@ try {
     },'authenticated input recovery not confirmed');
   }
   console.log('PASS: both diagnostic entry points through the desktop host and authenticated relay');
+  const guestLock=join(root,'guest.lock');
+  const expectLock=async enabled=>{
+    if (process.platform!=='darwin') return;
+    await until(async()=> (await readFile(guestLock,'utf8').catch(()=>''))==='mac-lock-control '+Number(enabled),
+      'wrong adapter lock policy after network or workspace change');
+  };
+  if (process.platform==='darwin') {
+    const {generation}=(await status(guest)).workspace;
+    const enabled=await fetch(guest.url+'settings',{method:'POST',
+      headers:{'X-CrossScreen-Native':'1','Content-Type':'application/json','X-MR-Generation':generation},
+      body:JSON.stringify({key:'macLockControl',value:true})});
+    assert.equal(enabled.status,202);
+    await expectLock(true);
+  }
   await change('guest','');
   await until(async()=> (await state(guest)).connection!=='online','guest stayed online');
   await change('guest',guestB);
@@ -152,8 +167,10 @@ try {
   await change('host',hostA);
   await delay(1800);
   await online(guest,guestB,hostA);
+  if (process.platform==='darwin') await writeFile(guestLock,'');
   await change('host',hostB);
   await online(guest,guestB,hostB);
+  await expectLock(true);
   await until(async()=> JSON.parse(await readFile(guest.settings+'.launch.json')).lastHost===hostB,'verified IP not cached');
   console.log('PASS: host rebind, authenticated rediscovery and address cache');
   const space=async(app,action,fields={})=>{
@@ -187,6 +204,7 @@ try {
   await online(guest,guestB,hostB);
   const settings=async app=>(await fetch(app.url+'settings',{headers:{'X-CrossScreen-Settings':'1'}})).json();
   assert.equal((await settings(guest)).textClipboard,false);
+  await expectLock(false);
   assert.deepEqual(await readFile(guest.settings+'.pair-guest.json'),prior);
   await setLayout('right',60);
   const homeGuest=(await status(guest)).workspace.active;
@@ -197,6 +215,7 @@ try {
     await until(async()=> (await status(guest)).workspace.active===expected,'automatic workspace selection');
     await online(guest,guestB,hostB);
     assert.equal((await settings(guest)).textClipboard,expected==='default');
+    await expectLock(expected==='default');
     if(expected==='default')await checkLayout('left',125);
     else await checkLayout('right',60);
   }
@@ -215,6 +234,7 @@ try {
   assert.equal(JSON.parse(await readFile(resumed.settings+'.launch.json')).lastHost,hostB);
   assert.equal((await connect(hostA)).status,202);
   await online(resumed,guestB,hostA);
+  await expectLock(true);
   await until(async()=> JSON.parse(await readFile(resumed.settings+'.launch.json')).lastHost===hostA,'manual address not saved');
   console.log('PASS: blocked multicast, unverified address ignored, manual IP only');
   console.log('PASS: restart and explicit multi-interface choice without re-pairing');

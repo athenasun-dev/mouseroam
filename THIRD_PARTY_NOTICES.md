@@ -1,6 +1,12 @@
 # MouseRoam third-party notices
 
-**Source inventory for MouseRoam 2.1.0-rc.7 on macOS arm64 and Windows x64.** This index describes source materials and the intended package layout. This source tree ships no binaries. The inventory of code compiled into native libraries and WebAssembly is provisional. Each component retains its own terms. The linked [license texts](licenses/) preserve the original copyright and notice wording. Identical files share a link.
+The two-computer pointer transport uses the bundled Node.js runtime, including its built-in datagram, network and cryptography modules. Diagnostic text is written through the operating system clipboard APIs. These features add no new npm package.
+
+The lock-screen confirmation on macOS uses Apple’s system LocalAuthentication framework. Windows display-state checks use operating system APIs. The Windows package includes the WebView2 loader. The separately supplied runtime has its own [diagnostic data practices](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy).
+
+**Source inventory for MouseRoam 2.2.0-dev.11 on macOS arm64 and Windows x64.** This index describes source materials and the intended package layout. This source tree ships no binaries. The inventory of code compiled into native libraries and WebAssembly is provisional. Each component retains its own terms. The linked [license texts](licenses/) preserve the original copyright and notice wording. Identical files share a link.
+
+File relay uses the existing desktop transfer code, platform APIs and attachment cache. Release checks use existing system interfaces, including the Windows Advapi32 import library. This update adds no JavaScript or Rust package dependency. The Windows system library is supplied by the operating system. For a binary distribution, check the actual bundled runtime, native modules and installer components against the notices below.
 
 ## Source and artwork
 
@@ -27,7 +33,7 @@ The following paths start inside the platform folder in each archive. Both build
 | macOS arm64 | `MouseRoam.app/Contents/Resources/Node-LICENSE.txt` | `MouseRoam.app/Contents/Resources/runtime/apps/desktop/` |
 | Windows x64 | `resources/Node-LICENSE.txt`, `resources/WebView2-LICENSE.txt` and `resources/WebView2-NOTICE.txt` | `resources/apps/desktop/` |
 
-This draft and the accompanying notice collection are separate from the reviewed archives. The packaging script includes the separate SDK notice linked above. The Windows installer also embeds NSIS components, including LZMA, System and nsDialogs. The installer’s license and source delivery review is still open. This index does not establish clearance to redistribute the installers.
+The packaging script includes the separate SDK notice linked above. The Windows installer uses the NSIS engine, System and nsDialogs plug-ins and the LZMA compression module. See the [NSIS license texts and linking exception](https://nsis.sourceforge.io/License). The module has separate terms. Check the exact build, applicable source availability and required notices before distributing an installer. The source inventory alone cannot establish binary redistribution clearance.
 
 ## npm packages
 

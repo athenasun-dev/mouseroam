@@ -8,6 +8,49 @@
 
 int main() {
     using namespace attachment;
+    assert(transferSize("0")==0 && transferSize("3221225472")==3ULL<<30);
+    assert(transferSize("10737418240")==10ULL<<30 && transferSize("9007199254740991")==maxTransferBytes);
+    for (auto bad:{"","-1","1.0","123x","9007199254740992","18446744073709551616"}) assert(!transferSize(bad));
+    assert(attachmentLimit((1ULL<<30)+1,1) && attachmentLimit(1,17) && !attachmentLimit(1ULL<<30,16));
+    const auto encode=[](unsigned i){return std::string("\"file")+std::to_string(i)+"\"";};
+    const auto limit=R"({"paths":[],"failure":"limit"})";
+    const auto unavailable=R"({"paths":[],"failure":"source"})";
+    assert(pathList(2,true,encode)==R"({"paths":["file0","file1"]})");
+    assert(pathList(64,true,encode).ends_with("\"file63\"]}"));
+    assert(pathList(65,true,encode)==limit && pathList(65,false,encode).empty());
+    assert(pathList(1,true,[](unsigned){return std::string(pathListLimit-12,'x');}).size()==pathListLimit);
+    assert(pathList(1,true,[](unsigned){return std::string(pathListLimit-11,'x');})==limit);
+    assert(pathList(2,true,[&](unsigned i){return i?std::string{}:encode(i);})==unavailable);
+    assert(pathList(0,true,encode)==unavailable && pathList(0,false,encode).empty());
+
+    FailedCopy failure;
+    const auto rejected="1\n!limit "+std::string(32,'a');
+    const auto unreadable="1\n!source "+std::string(32,'b');
+    failure.observe(rejected,L"desk",7,1000,true);
+    assert(failure.reason=="limit" && failure.current(7,10999));
+    assert(!failure.current(7,11000) && !failure.current(8,1001));
+    assert(!allowed(*failure.ticket,*failure.ticket,true));
+    assert(shortcutRoute(true,failure.ticket,7,false,1001)==Route::Warning);
+    assert(shortcutRoute(false,failure.ticket,7,false,1001)==Route::Warning);
+    assert(shortcutRoute(false,failure.ticket,7,true,1001)==Route::System);
+    assert(shortcutRoute(true,failure.ticket,7,false,11000)==Route::System);
+    assert(shortcutRoute(true,failure.ticket,8,false,1001)==Route::System);
+    failure.ticket.reset();
+    failure.observe(rejected,L"desk",7,1010,true);
+    assert(!failure.ticket);
+    failure.observe(unreadable,L"desk",7,1100,true);
+    assert(failure.ticket && failure.reason=="source");
+    failure.observe(unreadable,L"desk",8,1200,true);
+    assert(!failure.ticket);
+    failure.observe(unreadable,L"desk",8,1300,true);
+    assert(!failure.ticket);
+    failure.observe(rejected,L"desk",8,1400,false);
+    failure.observe(rejected,L"desk",8,1500,true);
+    assert(!failure.ticket);
+    for (const auto& bad:{rejected+"a",unreadable+"x","0\n!limit "+std::string(32,'a'),"1\n!source "+std::string(32,'X')}) {
+        failure.observe(bad,L"desk",8,1510,true);
+        assert(!failure.ticket);
+    }
     PasteReceipt receipt;
     receipt.begin("preparing",L"desk-a","",10);
     assert(receipt.json()==R"({"reason":"preparing"})");
@@ -58,6 +101,48 @@ int main() {
     // First press only prepares. Even if the file arrives before the first
     // key-up, holding V must never trigger another clipboard request.
     const Selection pending{std::string(32,'a'),L"desk-a",33};
+    {
+        // Ctrl+V, release, and a separate Ctrl+V during an Explorer download.
+        // The local clipboard still contains A. Only the first press requests B.
+        struct Folder {
+            int window, control, view;
+            std::wstring directory;
+            bool operator==(const Folder&) const = default;
+        };
+        const Folder original{1,2,3,L"one"};
+        std::optional<Folder> target=original;
+        const Selection noSpace{pending.id,L"",pending.sequence};
+        assert(!sameFolderPaste(noSpace,original,target,noSpace,33,1000,1100,true));
+        std::optional<Selection> current=pending;
+        PasteKey key;
+        bool busy=false;
+        unsigned transfers=0, native=0;
+        auto press=[&](bool active=true,unsigned sequence=33,unsigned sampled=1000) {
+            const bool handled=key.handle(false,[&] {
+                if (!busy) { ++transfers; busy=true; return true; }
+                if (sameFolderPaste(pending,original,target,current,sequence,sampled,1330,active)) return true;
+                ++native;
+                return false;
+            });
+            assert(key.handle(true,[]{return false;})==handled);
+            return handled;
+        };
+        assert(press() && press() && transfers==1 && native==0);
+        assert(!press(false) && !press(true,34) && !press(true,33,999) && !press(true,33,0));
+        for (const auto& changed : {Folder{4,2,3,L"one"},Folder{1,4,3,L"one"},
+                                    Folder{1,2,4,L"one"},Folder{1,2,3,L"two"}}) {
+            target=changed;
+            assert(!press());
+        }
+        target.reset();
+        assert(!press());
+        target=original;
+        current->id[0]='b'; assert(!press());
+        *current=pending; current->space=L"desk-b"; assert(!press());
+        *current=pending; current->sequence++; assert(!press());
+        current.reset();
+        assert(!press() && transfers==1 && native==13);
+    }
     for (bool bridged : {false,true}) {
         for (bool quick : {false,true}) {
             PasteKey key;

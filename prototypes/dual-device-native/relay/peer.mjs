@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { decodePair, inheritPairStore } from '../../../apps/desktop/pair-store.mjs';
+import { openMotion } from '../../../apps/desktop/mesh-motion.mjs';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { resolve, relative, sep, dirname } from 'node:path';
@@ -102,10 +103,38 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
   // The parent consumes complete lines, even if the adapter splits a write.
   const child = spawn(adapter, adapterArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
   const events=createInterface({input:child.stderr,crlfDelay:Infinity});
-  events.on('line',line=>process.stderr.write(line+'\n'));
+  events.on('line', line => {
+    // Consume local timing records here. Never forward them to a peer or logs.
+    if (line.startsWith('[motion-stats]')) {
+      const stat = /^\[motion-stats\] (win|mac)((?: \d{1,10}){6})$/.exec(line);
+      if (stat && process.env.MOUSEROAM_MOTION_STATS === '1' && process.connected) {
+        process.send({ type:'pointer:stats', source:stat[1], values:stat[2].trim().split(' ').map(Number) }, () => {});
+      }
+      return;
+    }
+    // Release coordinates belong to this adapter and must never reach the
+    // peer, console, or a diagnostic log. Consume malformed records too.
+    if (/^\[native-drag\] (?:released|cancelled)/.test(line)) {
+      const up = /^\[native-drag\] released ([a-f0-9]{32}) (remote|physical) (-?\d{1,7}) (-?\d{1,7})$/.exec(line);
+      const cancel = /^\[native-drag\] cancelled ([a-f0-9]{32})$/.exec(line);
+      if (up) fileEvent({type:'input:release', id:up[1], release:up[2], x:Number(up[3]), y:Number(up[4])});
+      else if (cancel) fileEvent({type:'input:release', id:cancel[1], release:'cancelled'});
+      return;
+    }
+    process.stderr.write(line+'\n');
+  });
   // The original guest keeps the original wire protocol. Other members prove an
   // independent secret over the same pinned TLS listener.
   let group = false, groupPoint, allowControl=true;
+  let motion;
+  function stopMotion() {
+    motion?.close();
+    motion = undefined;
+  }
+  function activateGroup() {
+    stopMotion();
+    group = true;
+  }
   let members = new Map(), withdrawn=new Set();
   const extra = new Map();
   const guests = new Set();
@@ -122,14 +151,15 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
     try {
       const data = JSON.parse(line.slice(groupPrefix.length));
       if (!data || typeof data.type !== 'string') return true;
-      if (mode === 'guest' && data.type === 'activate') group = true;
+      if (mode === 'guest' && data.type === 'activate') activateGroup();
       if (group) fileEvent({ type:'group:packet', id, data });
     } catch { /* Ignore an invalid envelope. */ }
     return true;
   }
   let server;
   let socket;
-  let linked = false;
+  let linked = false, displayReplies = false;
+  const displayReply = line => line === 'return locked' || line === 'return dark';
   let ready = false;
   let remoteReady = false;
   let stopping = false;
@@ -153,6 +183,7 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
       }
       if(message?.type==='access:control' && typeof message.enabled==='boolean'){
         if(allowControl && !message.enabled && !group) {
+          motion?.reset();
           native('input-control return');
           if(linked){network('leave');network('return');}
         }
@@ -163,6 +194,7 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
         if (closingTrust || stopping) return;
         if (!message.notify || !linked || !socket?.writable) { stop(); return; }
         closingTrust = true;
+        stopMotion();
         linked = false;
         native('offline');
         const deadline = setTimeout(stop, 300).unref();
@@ -180,12 +212,13 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
         }
         return;
       }
-      if (message?.type === 'group:start' && (mode === 'host' || message.cached===true)) { group = true; return; }
+      if (message?.type === 'group:start' && (mode === 'host' || message.cached===true)) { activateGroup(); return; }
       if (message?.type === 'group:send') {
         route(mode === 'guest' || message.id === 'first' ? socket : extra.get(message.id), message.data);
         return;
       }
       if (typeof message?.line !== 'string') return;
+      if (message.type === 'group:native' && group && displayReply(message.line)) return native(message.line);
       if (message.type === 'group:native' && (group || message.line.startsWith('edge-policy '))) {
         if (lines.test(message.line) || localDragControl.test(message.line)
           || /^(?:online|offline|layout-block|layout-edge (?:left|right|up|down) [a-f0-9]{32}|layout-spans (?:left|right|up|down)(?: -?\d{1,6}){2,386}|primary-control (?:local|peer|none|free)|input-control (?:return|pause|resume)|group-jump|group-mode [01]|group-sides [a-z,]{1,24}|edge-policy [0-5](?: [01] [01] (?:-|[A-Za-z0-9+\/=]{1,1368}))?)$/.test(message.line)) native(message.line);
@@ -195,15 +228,18 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
       if (message.type === 'input:local' &&
           ((!group && linked && message.line==='jump-local') ||
            localCursorLocator.test(message.line) ||
+           (process.platform === 'darwin' && process.env.CROSSSCREEN_MANAGED_CONTROL === '1' && /^mac-lock-control [01]$/.test(message.line)) ||
            /^jump-keys [0-8](?: \d{3,4} \d{1,10}){0,8}$/.test(message.line))) {
         native(message.line);
         return;
       }
       if (message.type === 'input:local' && /^input-control (recover|restart) [a-f0-9]{32}$/.test(message.line)) {
+        motion?.reset();
         native(message.line);
         return;
       }
       if (message.type === 'input:local' && /^(?:input-control (?:pause|resume|return)|primary-control (?:local|peer|none|free)|history-key (?:[1-9]|1[0-5]) (?:[4-9]|[1-3][0-9]|5[89]|6[0-9]) [01] [01] [01]|history-paste [0-9]{1,10}(?: [a-f0-9]{32})?)$/.test(message.line)) {
+        if (/^input-control (pause|return)$/.test(message.line)) motion?.reset();
         native(message.line);
         return;
       }
@@ -225,17 +261,28 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
     });
     process.on('disconnect', stop);
   }
+  let nextMotion = 0;
+  function pointerActivity(line) {
+    if (!line.startsWith('move ')) return;
+    const now = performance.now();
+    if (now < nextMotion) return;
+    nextMotion = now + 200;
+    fileEvent({type:'pointer:active'});
+  }
   function native(line) {
     if (child.stdin.writable) child.stdin.write(line + '\n');
+    pointerActivity(line);
   }
   function network(line) {
     if (!socket?.writable) return;
     if (socket.writableLength > 32_768) { socket.destroy(); return; }
     socket.write(line + '\n');
+    pointerActivity(line);
   }
   function stop() {
     if (stopping) return;
     stopping = true;
+    stopMotion();
     clearTimeout(retry);
     native('offline');
     child.stdin.end();
@@ -246,6 +293,15 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
   function setLinked() {
     if (linked || closingTrust || stopping) return;
     linked = true;
+    // Old relays safely ignore unknown group metadata. Never send an extended
+    // dual-device input line unless this authenticated socket opted in.
+    if (!group && process.env.CROSSSCREEN_MANAGED_CONTROL === '1') {
+      network('group {"type":"display-replies"}');
+      const current = socket;
+      motion = openMotion({tls:current, host:mode === 'host', control:network, deliver:native, report:fileEvent,
+        allowed:() => linked && !group && allowControl && !stopping && !closingTrust &&
+          socket === current && current.writable && !current.destroyed});
+    }
     if (mode === 'guest' && process.env.CROSSSCREEN_MANAGED_CONTROL === '1') network('file {"command":"group-capable"}');
     if (!group) native('online');
     report('双端输入适配器就绪');
@@ -314,23 +370,34 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
       // Only the original authenticated socket can withdraw this pairing.
       // Additional members were routed above and never enter this branch.
       if (line === 'file {"command":"trust-revoked"}') {
-        if (linked && socket === connection && !pair.groupMember)
+        if (linked && socket === connection && !pair.groupMember) {
+          stopMotion();
           fileEvent({ type: 'trust:withdrawn' });
+        }
         return;
       }
+      if (linked && line === 'group {"type":"display-replies"}') { displayReplies=true; return; }
+      if (linked && socket === connection && motion?.handle(line)) return;
       if (linked && groupFrame('first',line)) return;
       if (mode === 'host' && linked && line === 'file {"command":"group-capable"}') {
         fileEvent({type:'group:capable',id:'first'}); return;
       }
       if (group) return;
-      if (linked && lines.test(line)) {
+      if (linked && displayReplies && displayReply(line)) {
+        motion?.incoming(line);
+        if (allowControl) native(line);
+      } else if (linked && lines.test(line)) {
+        if (allowControl) motion?.incoming(line);
         if(allowControl || line==='leave' || line==='return')native(line);
         else if(line.startsWith('offer '))network('return');
       }
       else if (linked && fileFrame(line)) {
         const clipboard = /^file \{"command":"clipboard-text","line":"([^"]+)"\}$/.exec(line)?.[1];
         const pause = /^file \{"command":"input-pause","value":([01])\}$/.exec(line)?.[1];
-        if (pause) {if(allowControl) native(`input-pause ${pause}`);}
+        if (pause) {
+          if (pause === '1') motion?.reset();
+          if (allowControl) native(`input-pause ${pause}`);
+        }
         else if (clipboard && clipboardFrame(clipboard)) fileEvent({ type: 'clipboard:frame', line: clipboard });
         else fileEvent({ type: 'file:frame', line });
       }
@@ -350,9 +417,11 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
         if (joined) fileEvent({type:'group:offline',id:other});
       }
       if (socket !== connection) return;
+      stopMotion();
       socket = undefined;
       if (linked && !transportFailed && !stopping) diagnostic('transport', 'disconnected');
       remoteReady = false;
+      displayReplies = false;
       linked = false;
       if (!group) native('offline');
       fileEvent({ type: 'file:offline' });
@@ -401,6 +470,10 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
     });
   }
   readLines(child.stdout, (line) => {
+    if (line === 'accepted-locked') {
+      motion?.reset();
+      line = 'accepted';
+    }
     const result = /^input-result ([a-f0-9]{32}) (clear|held|unavailable)$/.exec(line);
     if (result) {
       fileEvent({type:'input:result', id:result[1], state:result[2]});
@@ -424,10 +497,12 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
       groupPoint=line.split(' ').slice(1).map(Number);
       return;
     }
-    if (group && (lines.test(line) || /^group-(?:jump [0-8]|next (?:left|right|up|down) \d{1,5})$/.test(line))) {
+    if (group && (lines.test(line) || displayReply(line) || /^group-(?:jump [0-8]|next (?:left|right|up|down) \d{1,5})$/.test(line))) {
       const point=groupPoint;
       groupPoint=undefined;
-      fileEvent({type:'group:input',line,point}); return;
+      fileEvent({type:'group:input',line,point});
+      pointerActivity(line);
+      return;
     }
     if (line === 'pet-local' || line === 'pet-takeover') {
       fileEvent({type:'pet:activity', takeover:line === 'pet-takeover'});
@@ -443,7 +518,12 @@ async function start(mode, path, address, portText, adapter, adapterArgs) {
     }
     const pause = /^input-pause ([01])$/.exec(line)?.[1];
     if (!allowControl) {if(line.startsWith('offer '))native('return');return;}
+    if ((pause || displayReply(line) || lines.test(line)) && motion?.outgoing(line)) {
+      pointerActivity(line);
+      return;
+    }
     if (pause) network(`file {"command":"input-pause","value":${pause}}`);
+    else if (displayReply(line)) network(displayReplies ? line : 'return');
     else if (lines.test(line)) network(line);
   }, stop);
   child.stdin.on('error', stop);

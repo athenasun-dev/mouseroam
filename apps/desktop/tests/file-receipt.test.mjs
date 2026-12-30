@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { receiveBytesNeeded, receiveCommittedFile, requireReceiveCapacity } from '../file-receipt.mjs';
-import { publishCommittedFolder } from '../folder-transfer.mjs';
+import { capacityIntervalBytes, maxArchiveBytes, receiveBytesNeeded, receiveCommittedFile, requireReceiveCapacity, validateFileDescriptor } from '../file-receipt.mjs';
+import { describeFolder, publishCommittedFolder } from '../folder-transfer.mjs';
 
 const folder = () => mkdtemp(join(tmpdir(), 'crossscreen-receipt-'));
 const offerFor = (bytes, name = '跨屏样本.txt') => ({
@@ -139,4 +139,74 @@ test('accepts an empty file and rejects unsafe names, corruption, oversize, and 
   await assert.rejects(receive({ signal: controller.signal, stream: Readable.from(cancelled()) }), { name: 'AbortError' });
   assert.equal((await readFile(join(directory, 'empty.txt'))).length, 0);
   assert.deepEqual(await readdir(directory), ['empty.txt']);
+});
+
+test('ordinary files use safe offsets, folder staging budgets two copies, and custom quotas still apply', () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const big = { name: 'large.bin', size: max };
+  assert.doesNotThrow(() => validateFileDescriptor(big, max));
+  assert.equal(receiveBytesNeeded(big), max);
+  assert.throws(() => validateFileDescriptor({ ...big, size: max + 1 }, max), { reason: 'limit' });
+  assert.throws(() => validateFileDescriptor({ ...big, size: 1024 ** 3 + 1 }, 1024 ** 3), /file size/);
+  assert.equal(receiveBytesNeeded({ size: maxArchiveBytes, folder: true }), max - 1);
+  assert.throws(() => validateFileDescriptor({ ...big, folder: true }, max), { reason: 'limit' });
+  assert.throws(() => receiveBytesNeeded({ size: maxArchiveBytes + 1, folder: true }), { reason: 'limit' });
+  assert.throws(() => receiveBytesNeeded(big, max + 1), { reason: 'limit' });
+});
+
+test('folder streams seek across empty and nonempty entries without narrowing large offsets', async t => {
+  const directory = await folder();
+  const huge = 10 * 1024 ** 3;
+  const marked = join(directory, 'b');
+  await writeFile(join(directory, 'a'), '');
+  await writeFile(marked, 'end');
+  await writeFile(join(directory, 'c'), 'after');
+  const original = { lstat: fs.lstat, open: fs.open };
+  const fakeSize = info => Object.assign(info, { size: huge });
+  const lstat = t.mock.method(fs, 'lstat', async (name, ...opts) => {
+    const info = await original.lstat(name, ...opts);
+    return name === marked ? fakeSize(info) : info;
+  });
+  const open = t.mock.method(fs, 'open', async (name, ...opts) => {
+    if (name !== marked) return original.open(name, ...opts);
+    const file = await original.open(name, ...opts);
+    return {
+      stat: async () => fakeSize(await file.stat()),
+      read(buffer, offset, length, position) {
+        assert.equal(position, huge - 3);
+        return file.read(buffer, offset, length, 0);
+      },
+      close: () => file.close(),
+    };
+  });
+  syncBuiltinESMExports();
+  try {
+    const archive = await describeFolder(directory, Number.MAX_SAFE_INTEGER);
+    assert.ok(archive.size > huge);
+    assert.equal((await archive.read(archive.size - 8, 8)).toString(), 'endafter');
+    await assert.rejects(archive.read(archive.size - 8, 9), /Invalid folder/);
+    await assert.rejects(describeFolder(directory, huge), { reason: 'limit' });
+  } finally {
+    open.mock.restore(); lstat.mock.restore(); syncBuiltinESMExports();
+  }
+});
+
+test('a long local copy rechecks the remaining budget before publication', async t => {
+  const directory = await folder();
+  let calls = 0;
+  const capacity = t.mock.method(fs, 'statfs', async () => ({ bsize: 1n,
+    bavail: ++calls === 1 ? BigInt(capacityIntervalBytes + 2) : 1n }));
+  syncBuiltinESMExports();
+  const block = Buffer.alloc(1024 * 1024);
+  async function* input() {
+    for (let i = 0; i < capacityIntervalBytes / block.length; i++) yield block;
+    yield Buffer.alloc(1);
+  }
+  try {
+    await assert.rejects(receiveCommittedFile({ directory, maxBytes: Number.MAX_SAFE_INTEGER,
+      offer: { name: 'growing.bin', size: capacityIntervalBytes + 1, sha256: '0'.repeat(64) },
+      remainingBytes: capacityIntervalBytes + 2, stream: Readable.from(input()) }), { reason: 'full' });
+    assert.equal(calls, 2);
+    assert.deepEqual(await readdir(directory), []);
+  } finally { capacity.mock.restore(); syncBuiltinESMExports(); }
 });

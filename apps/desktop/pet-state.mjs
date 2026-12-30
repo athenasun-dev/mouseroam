@@ -126,12 +126,58 @@ export function createPetState() {
   let transition;
   let events=[];
   let worker;
+  let retireTimer;
   let resolveFrame;
   let disabled=false;
   let stopped=false;
   let lastDemand=-Infinity;
+  let busyUntil=0, lastGaze, wake;
+
+  function activate(now) {
+    busyUntil=now+650;
+    wake?.();
+  }
+
+  // Wait before drawing, never after an event. A single local sprite client
+  // can park one request. Do not retain an old PNG across focus changes.
+  function rest(gaze,lifted,now=Date.now()) {
+    const moved = gaze?.[0] !== lastGaze?.[0] || gaze?.[1] !== lastGaze?.[1];
+    lastGaze=gaze;
+    if (moved || lifted || now-lastDemand>600) activate(now);
+    if (stopped || disabled || wake || events.length || now<busyUntil ||
+        transferAppearance(current?.transfer,transferAt,now)) return;
+    return new Promise(resolve=>{
+      const timer=setTimeout(finish,140);
+      function finish() {
+        clearTimeout(timer);
+        wake=undefined;
+        resolve();
+      }
+      wake=finish;
+    });
+  }
 
   function update(next, now=Date.now()) {
+    // Only an explicit off switch retires the renderer. Never cold-start on
+    // focus changes, temporary occlusion or the arrival of a transfer.
+    if (next.petVisible === false && current?.petVisible !== false) {
+      revision++;
+      events = [];
+      wake?.();
+      if (worker) retireTimer = setTimeout(() => {
+        retireTimer = undefined;
+        const retiring = worker;
+        worker = undefined;
+        resolveFrame?.(null);
+        resolveFrame = undefined;
+        void retiring?.terminate();
+      }, 30_000).unref();
+    } else if (next.petVisible !== false && current?.petVisible === false) {
+      clearTimeout(retireTimer);
+      retireTimer = undefined;
+      events = [['clear']];
+      activate(now);
+    }
     if (next.focus !== current?.focus || next.connection !== current?.connection) {
       revision++;
       events=[['clear']];
@@ -139,10 +185,12 @@ export function createPetState() {
         (next.focus === 'peer' || current.focus === 'peer')
         ? (next.focus === 'peer' ? 'departure' : 'arrival') : undefined;
       changeAt=now;
+      activate(now);
     }
     if (next.transfer?.id !== current?.transfer?.id || next.transfer?.state !== current?.transfer?.state) {
       revision++;
       transferAt=now;
+      activate(now);
     }
     current=next;
   }
@@ -158,6 +206,7 @@ export function createPetState() {
         kind==='wheel' && (Math.abs(n)!==1 || value!==undefined)) return;
     if (events.length>=48) events=[['clear']];
     events.push([kind,n,Number(value)]);
+    activate(Date.now());
   }
 
   function render(motion,gaze,lifted=false,skin='black',now=Date.now(),onRingOnly,frownAt) {
@@ -170,7 +219,7 @@ export function createPetState() {
     const local = current?.connection === 'online'
       ? current.focus === 'local'
       : current?.controller?.free || current?.group?.free ? true : current?.controller?.owner ? current.controller.owner === 'local' : current?.role === 'host';
-    if (stopped || disabled || resolveFrame || (!appearance && !local && animated !== 'departure')) return null;
+    if (stopped || disabled || current?.petVisible === false || resolveFrame || (!appearance && !local && animated !== 'departure')) return null;
     const ringOnly = !!appearance && !local;
     if (ringOnly) {
       // Never resume an interrupted departure after the ring is cancelled.
@@ -180,20 +229,21 @@ export function createPetState() {
     if (!worker) {
       try {
         worker=new Worker(new URL('./native/pet-render.mjs',import.meta.url));
+        const active = worker;
         worker.on('message', message => {
-          resolveFrame?.(message.png ? Buffer.from(message.png) : null);
+          if (active !== worker) return;
+          const png=message.png;
+          resolveFrame?.(png ? Buffer.from(png.buffer,png.byteOffset,png.byteLength) : null);
           resolveFrame=undefined;
         });
-        worker.on('error', () => {
+        const failed = () => {
+          if (active !== worker) return;
           disabled=true;
           resolveFrame?.(null);
           resolveFrame=undefined;
-        });
-        worker.on('exit', () => {
-          disabled=true;
-          resolveFrame?.(null);
-          resolveFrame=undefined;
-        });
+        };
+        worker.on('error', failed);
+        worker.on('exit', failed);
         worker.unref();
       } catch { disabled=true; return null; }
     }
@@ -209,8 +259,10 @@ export function createPetState() {
     return pending;
   }
 
-  return { update,input,render,close() {
+  return { update,input,render,rest,activity:()=>activate(Date.now()),close() {
     stopped=true;
+    clearTimeout(retireTimer);
+    wake?.();
     resolveFrame?.(null);
     resolveFrame=undefined;
     void worker?.terminate();

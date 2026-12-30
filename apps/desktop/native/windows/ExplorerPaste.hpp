@@ -213,6 +213,7 @@ struct ArmedPaste {
     ULONGLONG sampled;
     std::wstring generation;
     attachment::Route route = attachment::Route::Folder;
+    attachment::Selection ticket() const { return {selection,generation,clipboardSequence}; }
 };
 
 class Shortcut {
@@ -223,9 +224,10 @@ class Shortcut {
     std::mutex bindings;
     std::shared_ptr<const ArmedPaste> armed;
     std::shared_ptr<const ArmedPaste> requested;
+    std::shared_ptr<const ArmedPaste> folderTask;
     static inline thread_local Shortcut* current = nullptr;
     attachment::PasteKey pasteKey;
-    std::optional<attachment::Selection> candidate;
+    std::optional<attachment::Selection> candidate, warned;
     ULONGLONG retryAfter = 0;
     std::optional<std::wstring> excludedSpace;
 
@@ -254,7 +256,12 @@ class Shortcut {
         if (!folder && (!offer || offer->sequence!=sequence)) return {};
 
         const bool excluded=!folder && excludedFromPreparation(*focus);
-        const auto route=attachment::shortcutRoute(folder,offer,sequence,excluded);
+        const auto route=attachment::shortcutRoute(folder,offer,sequence,excluded,now);
+        if (route==attachment::Route::Warning) {
+            if (folder && (sample->selection!=offer->id || sample->generation!=offer->space)) return {};
+            return std::make_shared<ArmedPaste>(ArmedPaste{{*focus,nullptr,{}},sequence,offer->id,now,
+                offer->space,attachment::Route::Warning});
+        }
         if (route==attachment::Route::Folder) return sample;
         if (route==attachment::Route::System) {
             if (excluded && offer) {
@@ -271,6 +278,16 @@ class Shortcut {
     bool firstPress(WPARAM kind) {
         if (kind != WM_KEYDOWN || !down(VK_CONTROL) || down(VK_MENU) || down(VK_SHIFT) || down(VK_LWIN) || down(VK_RWIN))
             return false;
+        if (const auto task = currentFolderTask()) {
+            // Explorer can navigate without changing the focused HWND. Ask
+            // its original resolver on the UI thread, never run COM in the hook.
+            if (GetClipboardSequenceNumber()!=task->clipboardSequence || currentFocus()!=task->target.focus)
+                return false;
+            DWORD_PTR matched = 0;
+            return SendMessageTimeoutW(owner,dispatchMessage,4,0,SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT,
+                       40,&matched) && matched && currentFolderTask()==task &&
+                GetClipboardSequenceNumber()==task->clipboardSequence && currentFocus()==task->target.focus;
+        }
         auto active=capture();
         if (!active || GetClipboardSequenceNumber()!=active->clipboardSequence) {
             // A second physical paste goes straight to the foreground app.
@@ -278,11 +295,15 @@ class Shortcut {
             return false;
         }
         const std::scoped_lock lock(bindings);
-        if (active->route==attachment::Route::Prepare && (!candidate || candidate->id!=active->selection ||
-            candidate->space!=active->generation || candidate->sequence!=active->clipboardSequence)) return false;
+        if (!candidate || candidate->id!=active->selection || candidate->space!=active->generation ||
+            candidate->sequence!=active->clipboardSequence) return false;
+        const bool warning=active->route==attachment::Route::Warning;
+        if (warning!=(candidate->warningUntil!=0) || (warning &&
+            (warned==candidate || GetTickCount64()>=candidate->warningUntil || requested))) return false;
         if (requested) return true;
         requested = std::move(active);
         if (!PostMessageW(owner, dispatchMessage, 0, 0)) { requested.reset(); return false; }
+        if (warning) warned=candidate;
         return true;
     }
 
@@ -316,7 +337,18 @@ public:
     void setCandidate(std::optional<attachment::Selection> ticket) {
         if (ticket) start();
         const std::scoped_lock lock(bindings);
+        // A failed new copy must get its normal one-shot warning.
+        if (ticket && ticket->warningUntil) folderTask.reset();
         candidate=std::move(ticket);
+    }
+    void setFolderTask(std::shared_ptr<const ArmedPaste> task) {
+        const std::scoped_lock lock(bindings);
+        folderTask=std::move(task);
+        if (folderTask) { armed.reset(); candidate.reset(); }
+    }
+    std::shared_ptr<const ArmedPaste> currentFolderTask() {
+        const std::scoped_lock lock(bindings);
+        return folderTask;
     }
     auto takeExclusion() {
         const std::scoped_lock lock(bindings);

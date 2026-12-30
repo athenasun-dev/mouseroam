@@ -117,6 +117,7 @@ final class InputBridge: @unchecked Sendable {
     private var dragRelease = DragRelease()
     private var releaseTimer: Timer?
     private var returnedDrag: String?
+    private var dropWitness: (id: String, origin: DragOrigin)?
     private var physicalLeft: Bool { CGEventSource.buttonState(.hidSystemState, button: .left) }
     private var dragReceiving = false
     private var localLocked = false
@@ -188,10 +189,31 @@ final class InputBridge: @unchecked Sendable {
     private var reportedHeld = false
     private var recoveryTicket: String?
     private var hasLocalInput: Bool { !heldKeys.isEmpty || !heldButtons.isEmpty || !shortcutKeys.isEmpty }
-    private var canCheckInput: Bool {
-        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return session["CGSSessionScreenIsLocked"] as? Bool != true && session["kCGSSessionOnConsoleKey"] as? Bool != false
+    private enum Console { case available, locked, inactive }
+    private var console: Console {
+        #if INPUT_ACCESS_TESTS
+        return AccessFixture.inactive ? .inactive : AccessFixture.locked ? .locked : .available
+        #else
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true else { return .inactive }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true ? .locked : .available
+        #endif
     }
+    private var canCheckInput: Bool { console == .available }
+    // A fresh offer can enter the login UI. A desktop grant never crosses
+    // a lock boundary and a login grant never crosses into the desktop.
+    private var allowLockedControl = false
+    private var lockedReceiver = false
+    private var lastMoveRead: UInt64 = 0
+    private var nextMotionReport: UInt64 = 0
+    private var motionCount = 0, longGaps = 0
+    private var maxGapUs: UInt64 = 0, maxQueueUs: UInt64 = 0, maxPostUs: UInt64 = 0
+    private var wakingConsole = Console.available
+    private var awaitingDesktop = false
+    private var nextWake: TimeInterval = 0
+    private var wakeGeneration = 0
+    private var wakingOffer: String?
+    private var wakeDeadline: TimeInterval = 0
     private var displayObserver: NSObjectProtocol?
     private var displayGeneration = 0
     private var displayActivity: IOPMAssertionID = 0
@@ -216,8 +238,13 @@ final class InputBridge: @unchecked Sendable {
                 }
             }
             attachments = handler
+            if !client.session.isEmpty {
+                finderPaste?.supportsRelayFolders = true
+                handler.relayPress = { [weak finderPaste] in finderPaste?.relayPress(id: $0, sequence: $1) }
+            }
             finderPaste?.attachmentSelection = { handler.update($0) }
             finderPaste?.preparingAttachment = { handler.isPreparing }
+            finderPaste?.allowsFailedAttachment = AttachmentPaste.foregroundAllowsPreparation
             finderPaste?.beginAttachment = { handler.begin($0, clipboard: $1) }
         } else { finderPaste = nil }
     }
@@ -291,8 +318,12 @@ final class InputBridge: @unchecked Sendable {
         let center = NSWorkspace.shared.notificationCenter
         observers = notices.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.attachments?.update(nil)
-                self?.localReturn(reason: "桌面会话暂停")
+                guard let self else { return }
+                self.attachments?.update(nil)
+                self.cancelWake()
+                if self.pending || self.sending || self.receiving != nil || self.returnedDrag != nil {
+                    self.localReturn(reason: "桌面会话暂停")
+                }
             }
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
@@ -304,6 +335,7 @@ final class InputBridge: @unchecked Sendable {
             })
         }
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.checkConsole()
             self?.reconcileLocalInput()
         }
         observers.append(center.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification,
@@ -317,7 +349,11 @@ final class InputBridge: @unchecked Sendable {
         permissionTimer = timer
         RunLoop.main.add(timer, forMode: .common)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            while let line = readLine() { DispatchQueue.main.async { [weak self] in self?.receive(line) } }
+            let measure = ProcessInfo.processInfo.environment["MOUSEROAM_MOTION_STATS"] == "1"
+            while let line = readLine() {
+                let readAt = measure && line.hasPrefix("move ") ? DispatchTime.now().uptimeNanoseconds : 0
+                DispatchQueue.main.async { [weak self] in self?.receive(line, readAt: readAt) }
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.localReturn(reason: "会话已结束")
                 stopAdapter()
@@ -344,7 +380,9 @@ final class InputBridge: @unchecked Sendable {
         emitAdapterDiagnostic(reason.diagnostic)
         guard first else { return }
         removeTap()
-        localReturn(reason: "跨屏控制权限不可用")
+        // The permission failure below is the cause. A queued source-cancel
+        // for the same offer would replace it in the user's diagnostics.
+        localReturn(reason: "跨屏控制权限不可用", pendingExit: nil)
         attachments?.update(nil)
         finderPaste?.setOnline(false)
         if let ticket = recoveryTicket { write("input-result \(ticket) unavailable") }
@@ -370,10 +408,35 @@ final class InputBridge: @unchecked Sendable {
     // every pixel. Button and key transitions always check immediately.
     private func mayMove() -> Bool {
         guard !rights.blocked else { return false }
+        if lockedReceiver { return mayControl() && checkConsole() }
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= nextMotionCheck else { return true }
         nextMotionCheck = now + 0.05
-        return mayControl()
+        return mayControl() && checkConsole()
+    }
+
+    @discardableResult private func checkConsole() -> Bool {
+        guard online, pending || sending || receiving != nil || returnedDrag != nil || awaitingDesktop else { return true }
+        let state = console
+        if lockedReceiver {
+            if state == .locked && allowLockedControl && receiving != nil && !localPaused &&
+                !peerPaused && !layoutBlocked && mayControl() { return true }
+            awaitingDesktop = true
+            localReturn(reason: "锁屏会话已结束")
+            return false
+        }
+        guard state == .available else {
+            if !awaitingDesktop || pending || sending || receiving != nil || returnedDrag != nil {
+                awaitingDesktop = true
+                localReturn(reason: "桌面会话暂停")
+            }
+            return false
+        }
+        if awaitingDesktop && !hasLocalInput && mayControl() {
+            awaitingDesktop = false
+            handoffDiagnostic("input-resumed")
+        }
+        return true
     }
 
     private func verifyAccess(forceProbe: Bool = false) {
@@ -518,7 +581,7 @@ final class InputBridge: @unchecked Sendable {
     }
 
     private func petInput(_ event: String) {
-        if reportsActivity && online && !sending { write("pet-input \(event)", bestEffort: true) }
+        if !lockedReceiver && reportsActivity && online && !sending { write("pet-input \(event)", bestEffort: true) }
     }
 
     private func reportTyping(key: Int, flags: CGEventFlags) {
@@ -573,12 +636,28 @@ final class InputBridge: @unchecked Sendable {
 
     private func decline(_ reason: String) {
         handoffDiagnostic(reason)
-        // Rust accepts return while Accepting. No new protocol messages are needed.
-        write("return")
+        if reason == "desktop-locked" { awaitingDesktop = true; write("return locked") }
+        else if reason == "display-dark" { write("return dark") }
+        else { write("return") }
+    }
+
+    // Keep the original offer gate order. localLocked is a screen pin,
+    // independent of the macOS lock screen checked after resolving the seam.
+    private var handoffBlock: String? {
+        if ProcessInfo.processInfo.systemUptime < takeoverUntil { return "takeover-guard" }
+        if sending { return "control-sending" }
+        if pending { return "handoff-pending" }
+        if localPaused { return "local-paused" }
+        if peerPaused { return "peer-paused" }
+        if localLocked { return "control-locked" }
+        return nil
     }
 
     private func offline(reason: String) {
         online = false
+        wakeGeneration += 1
+        wakingOffer = nil
+        awaitingDesktop = false
         peerPaused = false
         localLocked = false
         finderPaste?.setOnline(false)
@@ -592,9 +671,10 @@ final class InputBridge: @unchecked Sendable {
     private enum PendingExit: String {
         case cancelled = "source-cancel", retreat = "source-retreat", timeout = "source-timeout"
         case inputHeld = "source-input-held", peerReturned = "peer-return"
+        case locked = "peer-locked", dark = "peer-dark"
     }
 
-    private func localReturn(reason: String, keyboard: Bool = false, pendingExit: PendingExit = .cancelled) {
+    private func localReturn(reason: String, keyboard: Bool = false, pendingExit: PendingExit? = .cancelled) {
         if localLocked && !pending && !sending && receiving == nil {
             localLocked = false
             if online { write("screen-lock 0") }
@@ -620,10 +700,10 @@ final class InputBridge: @unchecked Sendable {
     // A declined offer or forced reset is not a new pointer landing. Only a
     // normal return or the user's switch shortcut can consume this location.
     @discardableResult
-    private func restoreSource(landing: CGPoint? = nil, pendingExit: PendingExit = .cancelled) -> CGPoint? {
+    private func restoreSource(landing: CGPoint? = nil, pendingExit: PendingExit? = .cancelled) -> CGPoint? {
         // Only unfinished offers are failures. A normal return from an
         // accepted session must not overwrite the last handoff diagnostic.
-        if pending {
+        if pending, let pendingExit {
             DispatchQueue.main.async { [weak self] in self?.handoffDiagnostic(pendingExit.rawValue) }
         }
         var home: CGPoint?
@@ -694,7 +774,30 @@ final class InputBridge: @unchecked Sendable {
                       width: visible.width, height: visible.height)
     }
 
+    // Only the adapter can distinguish a normal up from releaseReceiver's
+    // synthetic cleanup. Consume each ticket once, before dispatching any
+    // callback. The desktop worker consumes this private pipe record locally.
+    private func finishDrop(_ origin: DragOrigin? = nil, at point: CGPoint = .zero) {
+        guard let witness = dropWitness else { return }
+        dropWitness = nil
+        let line: String
+        if origin == witness.origin, dragIn == witness.id, injectedButtons == [0],
+           online, !rights.blocked, !layoutBlocked, !localPaused, !peerPaused,
+           let x = Int32(exactly: point.x.rounded()), let y = Int32(exactly: point.y.rounded()) {
+            line = "[native-drag] released \(witness.id) \(witness.origin.rawValue) \(x) \(y)"
+        } else {
+            line = "[native-drag] cancelled \(witness.id)"
+        }
+        #if INPUT_ACCESS_TESTS
+        AccessFixture.drops.append(line)
+        #else
+        guard finderPaste?.supportsRelayFolders == true else { return }
+        outbound.async { try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8)) }
+        #endif
+    }
+
     private func releaseReceiver() {
+        finishDrop()
         cursorLocator.cancel()
         petActivity = LocalPetActivity()
         remoteHistoryHeld = nil
@@ -706,6 +809,8 @@ final class InputBridge: @unchecked Sendable {
             if heldButtons.contains(button) { injectedButtons.remove(button) } else { postButton(button, false) }
         }
         wakeOnlyButtons.removeAll()
+        lockedReceiver = false
+        lastMoveRead = 0
         if displayActivity != 0 {
             IOPMAssertionRelease(displayActivity)
             displayActivity = 0
@@ -758,8 +863,19 @@ final class InputBridge: @unchecked Sendable {
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             cursorLocator.cancel()
         }
-        guard event.getIntegerValueField(.eventSourceUserData) != marker,
+        let eventTag = event.getIntegerValueField(.eventSourceUserData)
+        guard eventTag != marker, eventTag != dropWitness.flatMap({ $0.origin.downTag($0.id) }),
               event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else { return original }
+        if type == .keyDown || type == .keyUp || type == .flagsChanged {
+            guard canCheckInput, !lockedReceiver else {
+                if pending || sending || receiving != nil { localReturn(reason: "本机键盘接管") }
+                return original
+            }
+        }
+        if (type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53)
+            || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            finishDrop()
+        }
         if sending || pending {
             switch type {
             case .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
@@ -857,6 +973,9 @@ final class InputBridge: @unchecked Sendable {
             let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
             if down { queuedSwitch = nil }
             if button == 0 && !down && returnedDrag != nil {
+                if type == .leftMouseUp, heldButtons == [0], returnedDrag == dragIn, mayControl() {
+                    finishDrop(.physical, at: event.location)
+                } else { finishDrop() }
                 returnedDrag = nil
                 injectedButtons.remove(0) // AppKit receives this physical release directly.
             }
@@ -1075,7 +1194,7 @@ final class InputBridge: @unchecked Sendable {
     }
 
     private func beginHandoff(_ location: CGPoint, drag: String?, keyboard: Bool) {
-        guard mayControl() else { return }
+        guard mayControl(), canCheckInput else { return }
         let bounds = screen(at: location)
         let fraction: Int
         if let seams, !groupMode {
@@ -1106,16 +1225,32 @@ final class InputBridge: @unchecked Sendable {
         }
     }
 
-    private func receive(_ line: String) {
+    private func receive(_ line: String, readAt: UInt64 = 0) {
+        let dispatched = readAt == 0 ? 0 : DispatchTime.now().uptimeNanoseconds
         let parts = line.split(separator: " ")
         guard let command = parts.first else { return }
+        if command == "mac-lock-control" {
+            allowLockedControl = line == "mac-lock-control 1"
+            if !allowLockedControl {
+                if wakingConsole == .locked { cancelWake() }
+                if lockedReceiver { localReturn(reason: "已关闭锁屏控制") }
+            }
+            return
+        }
+        if (command == "history-paste" || command == "drag-arm" || command == "return-drag")
+            && (lockedReceiver || !canCheckInput) { return }
+        if ["offline", "reset-control", "recover-control", "leave"].contains(command) { wakingOffer = nil }
+        if ["layout-block", "layout-edge", "layout-spans", "drag-disarm"].contains(command) ||
+            line == "local-paused 1" || line == "peer-paused 1" { cancelWake() }
         switch command {
         case "offer":
-            guard mayControl() else { return decline("input-unavailable") }
+            guard !rights.blocked else { return decline("input-unavailable") }
+            // Newly lost permission was already diagnosed by suspendControl.
+            guard mayControl() else { write("return"); return }
         case "accepted", "return-drag", "history-paste", "jump-local", "group-jump", "drag-arm":
             guard mayControl() else { return }
         case "button", "key":
-            guard receiving != nil, mayControl() else { return }
+            guard receiving != nil, mayControl(), checkConsole() else { return }
         case "move", "wheel":
             guard receiving != nil, mayMove() else { return }
         case "recover-control":
@@ -1178,6 +1313,7 @@ final class InputBridge: @unchecked Sendable {
             return
         }
         if command == "layout-block" {
+            finishDrop()
             cursorLocator.cancel()
             layoutBlocked = true
             if returnedDrag != nil { releaseReceiver() }
@@ -1230,6 +1366,8 @@ final class InputBridge: @unchecked Sendable {
             return
         }
         if (command == "local-paused" || command == "peer-paused"), parts.last == "1" {
+            if lockedReceiver { localReturn(reason: "锁屏会话已暂停") }
+            finishDrop()
             cursorLocator.cancel()
             attachments?.update(nil)
         }
@@ -1251,14 +1389,20 @@ final class InputBridge: @unchecked Sendable {
             return
         }
         if command == "offline" { pendingJump = nil; offline(reason: "对侧已离线"); return }
-        guard online, !rights.blocked else { return }
+        guard online, !rights.blocked else {
+            if command == "offer", !online { handoffDiagnostic("peer-offline") }
+            return
+        }
         if command == "screen-lock", parts.count == 2, receiving != nil {
             remoteLocked = parts[1] == "1"
             if remoteLocked { cursorLocator.cancel() }
             return
         }
         if command == "drag-arm", parts.count == 3 || parts.count == 4 {
-            if parts[1] == "incoming", parts.count == 3 { dragIn = String(parts[2]) }
+            if parts[1] == "incoming", parts.count == 3 {
+                if dragIn != String(parts[2]) { finishDrop() }
+                dragIn = String(parts[2])
+            }
             else if parts[1] == "outgoing" {
                 dragOut = String(parts[2])
                 dragReturnReady = parts.count == 4 && parts[3] == "return"
@@ -1273,7 +1417,7 @@ final class InputBridge: @unchecked Sendable {
         if command == "drag-disarm", parts.count == 2 {
             let id = String(parts[1])
             if returnedDrag == id { releaseReceiver() }
-            if dragIn == id { dragIn = nil }
+            if dragIn == id { finishDrop(); dragIn = nil }
             if dragOut == id { dragOut = nil }
             return
         }
@@ -1281,29 +1425,45 @@ final class InputBridge: @unchecked Sendable {
             guard (3...4).contains(parts.count), let toward = Edge(rawValue: String(parts[1])),
                   let fraction = Int(parts[2]), (0...10000).contains(fraction) else { return }
             guard !layoutBlocked, toward.opposite == edge else { return decline("layout-mismatch") }
-            guard ProcessInfo.processInfo.systemUptime >= takeoverUntil, !sending, !pending, !localPaused, !peerPaused, !localLocked else { return decline("control-busy") }
-            reconcileLocalInput()
-            guard heldButtons.isEmpty, heldKeys.isEmpty else { return decline("local-input-held") }
+            if let handoffBlock { return decline(handoffBlock) }
             if parts.count == 4 && dragIn != String(parts[3]) { return decline("drag-not-ready") }
             guard let arrival = entrance(fraction, inset: 18) else { return decline("no-seam") }
+            let desktop = console
+            guard desktop != .inactive else { return decline("input-unavailable") }
+            if desktop == .locked && (!allowLockedControl || parts.count != 3) {
+                _ = wakeDisplayIfAsleep(at: arrival)
+                return decline("desktop-locked")
+            }
+            reconcileLocalInput()
+            guard heldButtons.isEmpty, heldKeys.isEmpty else { return decline("local-input-held") }
+            if wakeDisplayIfAsleep(at: arrival) {
+                wakingOffer = line
+                wakingConsole = desktop
+                wakeDeadline = ProcessInfo.processInfo.systemUptime + 0.30
+                waitForDisplay(arrival)
+                return
+            }
+            guard console == desktop else { return decline("input-unavailable") }
             releaseReceiver()
             takeoverDelta = .zero
             receiving = toward.opposite
+            lockedReceiver = desktop == .locked
             dragReceiving = parts.count == 4
+            if dragReceiving { dropWitness = (String(parts[3]), .remote) }
             remotePosition = arrival
             incomingHandoff = IncomingHandoff(started: ProcessInfo.processInfo.systemUptime, landing: arrival,
                                               returningEnabled: dragReceiving)
-            _ = wakeDisplayIfAsleep(at: arrival)
             postMove(remotePosition)
             // Waking a display may invalidate access between offer and ACK.
             // suspendControl sends return instead of confirming this handoff.
-            guard mayControl() else { return }
+            guard mayControl(), checkConsole() else { return }
             nextMotionCheck = 0
-            write("accepted")
-            if receiving != nil { cursorLocator.land(at: arrival, from: .remote, dragging: dragReceiving) }
+            write(lockedReceiver ? "accepted-locked" : "accepted")
+            if receiving != nil && !lockedReceiver { cursorLocator.land(at: arrival, from: .remote, dragging: dragReceiving) }
             reportHandoff("landed")
             report("已接受切屏")
         } else if command == "accepted", pending {
+            guard checkConsole() else { return }
             guard HandoffPolicy.stillEligible(keys: heldKeys, trigger: edgeTrigger), shortcutKeys.isEmpty,
                   dragOffered ? heldButtons == [0] && dragOut != nil : heldButtons.isEmpty else {
                 localReturn(reason: "本机按键仍按下，已取消切屏", pendingExit: .inputHeld)
@@ -1330,11 +1490,13 @@ final class InputBridge: @unchecked Sendable {
             restoreSource(landing: point)
             remotePosition = point
             returnedDrag = id
+            dropWitness = (id, .physical)
             cursorLocator.land(at: point, from: .returning, dragging: true)
             postButton(0, true)
             report("已接手回拖文件")
         } else if command == "return" {
-            if let home = restoreSource(pendingExit: .peerReturned) { cursorLocator.land(at: home, from: .returning) }
+            let reason: PendingExit = line == "return locked" ? .locked : line == "return dark" ? .dark : .peerReturned
+            if let home = restoreSource(pendingExit: reason) { cursorLocator.land(at: home, from: .returning) }
         } else if command == "leave" {
             if incomingHandoff != nil { reportHandoff("source-left") }
             releaseReceiver()
@@ -1373,7 +1535,27 @@ final class InputBridge: @unchecked Sendable {
                 } else {
                     remotePosition = hasLocalTarget ? target : CGPoint(x: max(bounds.minX, min(bounds.maxX - 1, target.x)),
                                              y: max(bounds.minY, min(bounds.maxY - 1, target.y)))
+                    let sample = readAt > 0 && !lockedReceiver && !remoteLocked && !awaitingDesktop
+                    let before = sample ? DispatchTime.now().uptimeNanoseconds : 0
                     postMove(remotePosition)
+                    if sample {
+                        let after = DispatchTime.now().uptimeNanoseconds
+                        let gap = lastMoveRead > 0 && readAt > lastMoveRead ? (readAt - lastMoveRead) / 1000 : 0
+                        lastMoveRead = readAt
+                        motionCount += 1
+                        if gap >= 50000 { longGaps += 1 }
+                        maxGapUs = max(maxGapUs, gap)
+                        maxQueueUs = max(maxQueueUs, (dispatched - readAt) / 1000)
+                        maxPostUs = max(maxPostUs, (after - before) / 1000)
+                        if nextMotionReport == 0 { nextMotionReport = after + 2_000_000_000 }
+                        if after >= nextMotionReport {
+                            let summary = "[motion-stats] mac \(motionCount) \(longGaps) \(maxGapUs) \(maxQueueUs) \(maxPostUs) 0\n"
+                            DispatchQueue.global(qos: .utility).async { FileHandle.standardError.write(Data(summary.utf8)) }
+                            motionCount = 0; longGaps = 0
+                            maxGapUs = 0; maxQueueUs = 0; maxPostUs = 0
+                            nextMotionReport = after + 2_000_000_000
+                        }
+                    }
                     cursorLocator.move(to: remotePosition, dragging: dragReceiving || !injectedButtons.isEmpty)
                 }
             case "button":
@@ -1396,18 +1578,43 @@ final class InputBridge: @unchecked Sendable {
         FileHandle.standardError.write(Data("[native-handoff] \(phase) \(milliseconds)\n".utf8))
     }
 
-    private func post(_ event: CGEvent?) {
+    private func post(_ event: CGEvent?, tag: Int64 = marker) {
         #if INPUT_ACCESS_TESTS
         if let event { AccessFixture.posted.append(event.type) }
         #else
-        event?.setIntegerValueField(.eventSourceUserData, value: marker)
+        event?.setIntegerValueField(.eventSourceUserData, value: tag)
         event?.post(tap: .cghidEventTap)
         #endif
     }
 
-    private func wakeDisplayIfAsleep(at point: CGPoint) -> Bool {
+    private func cancelWake() {
+        guard wakingOffer != nil else { return }
+        wakingOffer = nil
+        write("return")
+    }
+
+    private func waitForDisplay(_ point: CGPoint) {
+        let deadline = wakeDeadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self, let offer = self.wakingOffer, deadline == self.wakeDeadline else { return }
+            let state = self.console
+            if state != self.wakingConsole || (state == .locked && !self.allowLockedControl) {
+                self.cancelWake()
+            } else if ProcessInfo.processInfo.systemUptime >= deadline {
+                self.wakingOffer = nil
+                self.decline("display-dark")
+            } else if self.displayAsleep(at: point) {
+                self.waitForDisplay(point)
+            } else {
+                self.wakingOffer = nil
+                self.receive(offer)
+            }
+        }
+    }
+
+    private func displayAsleep(at point: CGPoint) -> Bool {
         #if INPUT_ACCESS_TESTS
-        return false
+        return AccessFixture.asleep
         #else
         var display = CGMainDisplayID()
         var count: UInt32 = 0
@@ -1415,11 +1622,38 @@ final class InputBridge: @unchecked Sendable {
         if CGGetDisplaysWithPoint(point, 1, &target, &count) == .success && count != 0 {
             display = target
         }
-        guard CGDisplayIsAsleep(display) != 0 else { return false }
-        let result = IOPMAssertionDeclareUserActivity("CrossScreen remote input" as CFString,
-                                                     kIOPMUserActiveRemote, &displayActivity)
-        return result == kIOReturnSuccess
+        return CGDisplayIsAsleep(display) != 0
         #endif
+    }
+
+    private func displayResult(_ value: String) {
+        if managedControl { FileHandle.standardError.write(Data("[display-check] \(value)\n".utf8)) }
+    }
+
+    // Return true for a dark display even when the request failed. A click
+    // intended only to wake the screen must never reach an unseen control.
+    private func wakeDisplayIfAsleep(at point: CGPoint) -> Bool {
+        guard displayAsleep(at: point) else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= nextWake else { return true }
+        nextWake = now + 3
+        wakeGeneration += 1
+        let generation = wakeGeneration
+        #if INPUT_ACCESS_TESTS
+        AccessFixture.wakes += 1
+        #else
+        guard IOPMAssertionDeclareUserActivity("MouseRoam remote input" as CFString,
+            kIOPMUserActiveRemote, &displayActivity) == kIOReturnSuccess else {
+            displayResult("failed")
+            return true
+        }
+        #endif
+        displayResult("requested")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, generation == self.wakeGeneration, self.online else { return }
+            self.displayResult(self.displayAsleep(at: point) ? "unconfirmed" : "lit")
+        }
+        return true
     }
 
     private func receiveButton(_ button: Int, down: Bool) {
@@ -1434,12 +1668,22 @@ final class InputBridge: @unchecked Sendable {
             wakeOnlyButtons.insert(button)
             return
         }
+        if dragReceiving {
+            if button == 0, !down { finishDrop(.remote, at: remotePosition) }
+            else if button != 0 || injectedButtons.contains(0) { finishDrop() }
+        }
         postButton(button, down)
         petInput("button \(button) \(down ? 1 : 0)")
         if button == 0 && !down { dragReceiving = false }
     }
 
     private func receiveKey(_ key: Int, down: Bool) {
+        if lockedReceiver {
+            guard down || injectedKeys.contains(key) else { return }
+            postKey(key, down)
+            return
+        }
+        if down && key == 41 { finishDrop() }
         if key == remoteHistoryHeld {
             if !down { remoteHistoryHeld = nil }
             return
@@ -1466,22 +1710,22 @@ final class InputBridge: @unchecked Sendable {
         ] where injectedKeys.contains(left) || injectedKeys.contains(right) { flags.insert(flag) }
         if (84...99).contains(key) { flags.insert(.maskNumericPad) }
         var output = key
-        if key < 224 {
+        if key < 224 && !lockedReceiver {
             guard let stroke = edits.stroke(key, down: down, flags: flags, convert: policy.convert) else { return }
             output = stroke.key
             flags = stroke.flags
         }
         guard let code = hidToPhysical[output] else { return }
-        if key == 25, finderPaste?.handlesPasteKey(down: down, flags: flags, origin: .peer,
+        if !lockedReceiver, key == 25, finderPaste?.handlesPasteKey(down: down, flags: flags, origin: .peer,
             allow: flags == .maskCommand && online && receiving != nil && !pending && !sending
                 && !localPaused && !peerPaused) == true { return }
-        if firstPasteDown && flags == .maskCommand { attachments?.passedPaste() }
+        if !lockedReceiver && firstPasteDown && flags == .maskCommand { attachments?.passedPaste() }
         if !down && heldKeys.contains(output) { return }
         let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
         event?.flags = flags
         if key >= 224 { event?.type = .flagsChanged }
         post(event)
-        if down { reportTyping(key: key, flags: flags) }
+        if down && !lockedReceiver { reportTyping(key: key, flags: flags) }
     }
 
     private func postButton(_ button: Int, _ down: Bool) {
@@ -1491,8 +1735,10 @@ final class InputBridge: @unchecked Sendable {
         ]
         guard buttons.indices.contains(button) else { return }
         if down { injectedButtons.insert(button) } else { injectedButtons.remove(button) }
-        post(CGEvent(mouseEventSource: source, mouseType: down ? types[button].0 : types[button].1,
-                     mouseCursorPosition: remotePosition, mouseButton: buttons[button]))
+        let event = CGEvent(mouseEventSource: source, mouseType: down ? types[button].0 : types[button].1,
+                            mouseCursorPosition: remotePosition, mouseButton: buttons[button])
+        let tag = down && button == 0 ? dropWitness.flatMap { $0.origin.downTag($0.id) } : nil
+        post(event, tag: tag ?? marker)
     }
 
     private func postMove(_ position: CGPoint) {

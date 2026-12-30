@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs, { mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { createConnection, createServer } from 'node:net';
@@ -64,14 +64,14 @@ test('deferred directory sizes cannot be used to substitute a file or change the
       frame('offer',{id:pending,native:true,...folder,...change,sha256:'a'.repeat(64)});
       await assert.rejects(paste,{reason:'source'});
     }
-    for(const total of [8,1024**3+4]){
+    for(const total of [8,Math.floor(Number.MAX_SAFE_INTEGER/2)+4]){
       frame('clipboard-batch',{count:2,total:3});
       frame('clipboard-batch-item',{index:0,name:'plain',size:3});
       frame('clipboard-batch-item',{index:1,...folder});
       const paste=peer.pasteClipboard(id,tmpdir());
       frame('offer',{id:'b'.repeat(32),name:'plain',size:3,sha256:'a'.repeat(64),batch:{id:paste.id,index:0,count:2,total}});
       assert.equal(state.state,'failed');
-      assert.equal(state.reason,'source');
+      assert.equal(state.reason,total===8?'source':'limit');
       assert.equal(state.filesCompleted,0);
     }
   }finally{peer.stop();}
@@ -569,4 +569,196 @@ test('native return drag needs an armed matching file and disarms on disconnect'
     assert.equal(commands.at(-1),'drag-disarm '+id);
     assert.equal(receiver.nativePreview(),null);
   } finally { receiver.stop(); }
+});
+
+// Opt in inside an isolated TMPDIR. The destination retains 13 GiB of
+// committed synthetic files. The source consists of sparse, marked fixtures.
+if (process.env.MOUSEROAM_TEST_LARGE_FILES === '1') {
+  test('3 and 10 GiB ordinary files stream in one batch with SHA-256 across 4 GiB',
+    { timeout: 15 * 60_000 }, async () => {
+      const root = await mkdtemp(join(tmpdir(), 'mouseroam-review-stream-'));
+      const inbox = join(root, 'inbox');
+      await mkdir(inbox);
+      const GiB = 1024 ** 3;
+      const free = await fs.statfs(inbox, { bigint: true });
+      assert.ok(free.bavail * (free.frsize || free.bsize) > 30n * BigInt(GiB), 'insufficient isolated test storage');
+      const pairing = join(root, 'pair');
+      const relay = fileURLToPath(new URL('../../../prototypes/dual-device-native/relay/peer.mjs', import.meta.url));
+      execFileSync(process.execPath, [relay, 'init', pairing]);
+      const files = [];
+      for (const gib of [3, 10]) {
+        const name = 'synthetic-' + gib + '.bin';
+        const size = gib * GiB;
+        const path = join(root, name);
+        const file = await fs.open(path, 'wx');
+        try {
+          await file.truncate(size);
+          for (const pos of [0, 2 * GiB - 3, 4 * GiB - 3, 8 * GiB + 23, size - 16]) {
+            if (pos + 16 <= size) await file.write(Buffer.alloc(16, gib + (pos % 251)), 0, 16, pos);
+          }
+        } finally { await file.close(); }
+        files.push({ path, name, size });
+      }
+      const jobs = {}, last = {}, offers = [];
+      const started = performance.now();
+      let peakRss = 0;
+      for (const role of ['host', 'guest']) {
+        const pair = JSON.parse(await readFile(join(pairing, role + '.json')));
+        jobs[role] = createFileJobs({ role, pair, address: '127.0.0.1', receiveDirectory: inbox,
+          sendFrame(line) {
+            const frame = JSON.parse(line.slice(5));
+            if (frame.command === 'offer') offers.push(frame);
+            queueMicrotask(() => jobs[role === 'host' ? 'guest' : 'host'].onFrame(line));
+          },
+          publish(state) {
+            last[role] = state;
+            peakRss = Math.max(peakRss, process.memoryUsage.rss());
+          } });
+        jobs[role].setOnline(true);
+      }
+      try {
+        const task = jobs.host.submitBatch(files.map(file => file.path));
+        while (last.host?.state !== 'completed' || last.guest?.state !== 'completed') {
+          for (const state of Object.values(last)) {
+            assert.ok(['waiting','sending','receiving','preparing','completed'].includes(state.state),
+              'unexpected transfer state ' + state.state + ' ' + state.reason);
+          }
+          await delay(50);
+        }
+        for (const role of ['host', 'guest']) {
+          assert.equal(last[role].id, task.id);
+          assert.equal(last[role].filesCompleted, 2);
+          assert.equal(last[role].bytes, 13 * GiB);
+        }
+        const seconds = (performance.now() - started) / 1000;
+        assert.equal(offers.length, 2);
+        for (const [i, {name, size}] of files.entries()) {
+          assert.equal(offers[i].size, size);
+          const received = await fs.open(join(inbox, name), 'r');
+          const hash = createHash('sha256');
+          try {
+            assert.equal((await received.stat()).size, size);
+            for await (const chunk of received.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 })) hash.update(chunk);
+          } finally { await received.close(); }
+          assert.equal(hash.digest('hex'), offers[i].sha256);
+        }
+        console.log('Verified 13 GiB loopback, 2 file hashes, wall seconds through final receipt',
+          seconds.toFixed(2), 'peak sampled combined process RSS MiB', (peakRss / 1024 ** 2).toFixed(1));
+      } finally {
+        jobs.host.stop();
+        jobs.guest.stop();
+      }
+    });
+}
+
+test('64 ordinary files preserve order with bounded metadata reads, 65 fail early, and unreadable paths stay source failures',
+  async t => {
+    const root = await mkdtemp(join(tmpdir(), 'mouseroam-review-selection-'));
+    const paths = Array.from({ length: 64 }, (_, i) => join(root, String(i) + '.txt'));
+    for (const path of paths) await writeFile(path, 'x');
+    const outgoing = [], peer = createFileJobs({ role: 'host', clipboardEnabled: true,
+      sendFrame: line => outgoing.push(JSON.parse(line.slice(5))), publish() {} });
+    const original = fs.lstat;
+    let active = 0, peak = 0;
+    const lstat = t.mock.method(fs, 'lstat', async (...args) => {
+      peak = Math.max(peak, ++active);
+      try { return await original(...args); } finally { active--; }
+    });
+    syncBuiltinESMExports();
+    try {
+      peer.setOnline(true);
+      const tooMany = [...paths, paths[0]];
+      assert.throws(() => peer.submitBatch(tooMany), { reason: 'limit' });
+      await assert.rejects(peer.previewBatch(tooMany), { reason: 'limit' });
+      await assert.rejects(peer.copyClipboardBatch(tooMany), { reason: 'limit' });
+      assert.equal(peak, 0);
+      await assert.rejects(peer.copyClipboard(join(root, 'missing')), { reason: 'source' });
+      await peer.copyClipboardBatch(paths);
+      const items = outgoing.filter(item => item.command === 'clipboard-batch-item');
+      assert.deepEqual(items.map(item => item.name), paths.map((_, i) => String(i) + '.txt'));
+      assert.ok(peak > 0 && peak <= 4);
+      const metadata = await original(paths[0]);
+      lstat.mock.mockImplementationOnce(async () => Object.assign(metadata, { size: Number.MAX_SAFE_INTEGER }));
+      await assert.rejects(peer.copyClipboardBatch(paths.slice(0, 2)), { reason: 'limit' });
+      const preview = await peer.previewBatch(paths);
+      assert.equal(outgoing.filter(item => item.command === 'drag-batch-item' && item.id === preview.id).length, 64);
+    } finally { peer.stop(); lstat.mock.restore(); syncBuiltinESMExports(); }
+  });
+
+test('ordinary limits fail closed with a legacy-compatible detail and preserve unspecific old peer errors', async () => {
+  const frames = [], states = [];
+  const peer = createFileJobs({ role: 'guest', receiveDirectory: tmpdir(), clipboardEnabled: true,
+    sendFrame: line => frames.push(JSON.parse(line.slice(5))), publish: state => states.push(state) });
+  const id = 'a'.repeat(32);
+  const frame = (command, fields) => peer.onFrame('file ' + JSON.stringify({ command, id, ...fields }));
+  peer.setOnline(true);
+  try {
+    for (const batch of [{ count: 65, total: 1 }, { count: 2, total: Number.MAX_SAFE_INTEGER + 1 }]) {
+      frame('offer', { name: 'one', size: 1, sha256: 'b'.repeat(64), batch: { ...batch, index: 0, id: 'c'.repeat(32) } });
+      assert.deepEqual(frames.at(-1), { command: 'fail', id, reason: 'source', detail: 'limit' });
+      assert.equal(peer.transferring(), false);
+    }
+    for (const detail of ['limit', undefined]) {
+      frame('clipboard-file', { name: 'one', size: 10 * 1024 ** 3 });
+      const paste = peer.pasteClipboard(id, tmpdir());
+      const transferId = frames.at(-1).id;
+      frame('fail', { id: transferId, reason: 'source', detail });
+      await assert.rejects(paste, { reason: detail ?? 'source' });
+      assert.equal(states.at(-1).reason, detail ?? 'source');
+      assert.equal(peer.transferring(), false);
+    }
+  } finally { peer.stop(); }
+});
+
+test('cancelling a manifest scan stops further groups and never offers a file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mouseroam-review-cancel-scan-'));
+  const path = join(root, 'sample');
+  await writeFile(path, 'x');
+  const original = fs.lstat;
+  const paused = Promise.withResolvers(), entered = Promise.withResolvers();
+  const lstat = t.mock.method(fs, 'lstat', async (...args) => {
+    entered.resolve();
+    await paused.promise;
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const messages = [], sender = createFileJobs({ role: 'guest', publish() {},
+    sendFrame: line => messages.push(JSON.parse(line.slice(5)).command) });
+  try {
+    sender.setOnline(true);
+    const { id } = sender.submitBatch(Array(64).fill(path));
+    await entered.promise;
+    sender.cancel(id);
+    paused.resolve();
+    await Promise.all(lstat.mock.calls.map(call => call.result));
+    await delay(10);
+    assert.ok(lstat.mock.callCount() <= 4);
+    assert.equal(sender.transferring(), false);
+    assert.ok(!messages.includes('offer'));
+  } finally { paused.resolve(); sender.stop(); lstat.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('preparation progress renews the file timer without extending the 15-second stall protection', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mouseroam-review-prepare-timer-'));
+  const path = join(root, 'sample');
+  await writeFile(path, Buffer.alloc(1024 * 1024));
+  const original = globalThis.setTimeout, refreshes = new Map();
+  const timers = t.mock.method(globalThis, 'setTimeout', (cb, ms, ...args) => {
+    const timer = original(cb, ms, ...args);
+    if ([300_000,15_000].includes(ms)) {
+      const refresh = timer.refresh.bind(timer);
+      timer.refresh = () => { refreshes.set(ms,(refreshes.get(ms) ?? 0) + 1); return refresh(); };
+    }
+    return timer;
+  });
+  const offered = Promise.withResolvers();
+  const sender = createFileJobs({ role: 'host', publish() {},
+    sendFrame: line => { if (JSON.parse(line.slice(5)).command === 'offer') offered.resolve(); } });
+  try {
+    sender.setOnline(true);
+    sender.submit(path);
+    await offered.promise;
+    assert.ok(refreshes.get(300_000) >= 4);
+    assert.ok(refreshes.get(15_000) >= 4);
+  } finally { sender.stop(); timers.mock.restore(); }
 });
