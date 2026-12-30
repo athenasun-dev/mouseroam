@@ -35,6 +35,14 @@ Imagine your Mac is on the left and your Windows PC on the right. You can type o
 | Copy text, images or files | Review **Settings → Clipboard & incoming files** and each device's permissions. Start with non-sensitive test data. |
 | Send a file | Drag a small test file across an edge. Wait for delivery and check the destination before removing the original. |
 
+### Drag files between computers
+
+*Illustration · Drag Lighthouse.jpg from Windows into the Seaside folder on your Mac. The original stays on Windows.*
+
+![The pointer drags Lighthouse.jpg from Windows into the Seaside folder on the Mac. The Mac keeps receiving the file as the pointer returns to Windows. A green check marks the saved copy.](MouseRoam-transfer-en.gif)
+
+[Try dragging this photo on the website](https://mouseroam.com/guides/transfer-files/)
+
 ## Set up a test pair
 
 Install and run as the same user on each computer. The maintainer tested installation, pairing, two-way mouse and keyboard control, clipboard sharing, file transfer and quitting on a Mac and a Windows PC. Exact OS versions were not recorded. First-download prompts, cross-account installation, sleep recovery and performance with more devices may vary and have not been verified across systems.
