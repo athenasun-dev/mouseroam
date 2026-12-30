@@ -39,9 +39,11 @@ Imagine your Mac is on the left and your Windows PC on the right. You can type o
 
 ### Drag files between computers
 
-*Illustration · Drag Lighthouse.jpg from Windows into the Seaside folder on your Mac. The original stays on Windows.*
+*dev.12 feature preview · Drag a photo from Windows to your Mac. The original stays on Windows. Mo waits until you drop the file and move the pointer back to Windows, then follows it briefly.*
 
-![The pointer drags Lighthouse.jpg from Windows into the Seaside folder on the Mac. The Mac keeps receiving the file as the pointer returns to Windows. A green check marks the saved copy.](MouseRoam-transfer-en.gif)
+![The pointer drags Lighthouse.jpg into the Seaside folder on the Mac. Mo follows the pointer only as it returns to Windows. The Mac keeps receiving the file, then shows a green check beside the saved copy. The original stays on Windows.](MouseRoam-transfer-v2-en.gif)
+
+The demo has the desktop pet and cursor locator enabled. In the current dev.11 download, only a ring appears when you cross screens without dragging.
 
 [Try dragging this photo on the website](https://mouseroam.com/guides/transfer-files/)
 

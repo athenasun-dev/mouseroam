@@ -39,9 +39,11 @@
 
 ### 跨屏拖放文件
 
-*文件拖放示意｜把 Windows 上的灯塔照片拖进 Mac 的「去看海」文件夹。Windows 保留原件。*
+*dev.12 功能预览｜把 Windows 上的灯塔照片拖进 Mac 文件夹，原件留在 Windows。拖文件时 Mo 不跟随，松手后把指针移回 Windows，Mo 才会跟上一小段。*
 
-![从 Windows 把「灯塔.jpg」拖到 Mac 文件夹并松手。指针返回 Windows 后，Mac 继续接收，完成时副本旁出现绿勾。原图仍在 Windows 上。](MouseRoam-transfer-zh-CN.gif)
+![将「灯塔.jpg」从 Windows 拖进 Mac 的「去看海」文件夹。拖动时指针旁只有文件。松手后，Mac 继续接收，指针返回 Windows 时小黑猫短暂跟随。Mac 上的副本出现绿勾，Windows 原件仍在。](MouseRoam-transfer-v2-zh-CN.gif)
+
+图中已开启桌宠和「跨屏找鼠标」。当前可下载的 dev.11 在空手跨屏时仅显示光圈。
 
 [用官网示例试拖这张照片](https://mouseroam.com/zh-cn/guides/transfer-files/)
 
