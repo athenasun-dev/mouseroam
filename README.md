@@ -1,16 +1,20 @@
 # MouseRoam
 
-**Share one mouse and keyboard between a Mac and a Windows PC on a trusted local network. Each computer keeps its own screen.**
+**Use one mouse and keyboard across a Mac and a Windows PC. Look for Mo in the corner of the screen to see which computer will receive your next keystroke.**
+
+Each computer keeps its own screen on a trusted local network. Turn on mouse and keyboard sharing, Free control and the desktop pet on both computers. When one person uses the shared mouse to cross screens, Mo moves to the screen where you can type.
 
 [简体中文](README.zh-CN.md) · **[Download Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [Official website](https://mouseroam.com/) · [Download status](https://mouseroam.com/download/)
 
-**dev.12 feature preview** · The public source code and Beta download are both dev.11. In that version, only a ring highlights the pointer when it crosses screens.
+**Mo is already on duty in the current dev.11 source and Beta download.** With the cursor locator on, a ring highlights the pointer when you cross without dragging. The little cat that briefly follows the pointer in both demos is a **dev.12 feature preview**.
 
-*dev.12 demo · Copy the sunset time on Windows and paste it into Weekend plans on your Mac. Mo briefly follows the pointer when you cross screens without dragging.*
+*Watch Mo switch corners as you copy the sunset time on Windows and use the same keyboard to paste it into Weekend plans on your Mac.*
 
-![dev.12 preview. The pointer moves to Windows to copy “Sat 6:42 PM” and returns to the Mac to paste it. A small black cat follows the pointer briefly on each crossing. Mo also sits in the corner of the active screen.](MouseRoam-pointer-en.gif)
+![Mo appears in the Windows corner as you copy “Sat 6:42 PM” and returns to the Mac corner as you paste. The cat briefly following the pointer is a dev.12 preview.](MouseRoam-pointer-en.gif)
 
-Both computers have mouse and keyboard sharing, Free control, text sharing, the desktop pet and the cursor locator enabled. The desktop pet switches to the active computer. Mo follows the pointer for about 1.2 seconds or until you click. This cue stays hidden while you drag a file. The demo enlarges the cue and adds buttons and a wave.
+The demo also uses text sharing and the cursor locator. The dev.12 pointer cue fades after about 1.2 seconds or disappears when you click. The illustration enlarges the cue and adds buttons and a wave.
+
+**Check sharing settings before you try it.** Clipboard sharing starts on for text, images and files in the default workspace. Authorized online computers can receive clipboard content even when Mo is on duty elsewhere. Use non-sensitive samples.
 
 **Try it in your browser** · [Drag a photo to a Mac](https://mouseroam.com/guides/transfer-files/) · [Copy a PDF and paste it into a chat](https://mouseroam.com/guides/transfer-files/#attachments) · [Flip Mo’s badge and pick a cat](https://mouseroam.com/mo/)
 
@@ -39,11 +43,11 @@ Imagine your Mac is on the left and your Windows PC on the right. You can type o
 
 ### Drag files between computers
 
-*dev.12 feature preview · Drag a photo from Windows to your Mac. The original stays on Windows. Mo waits until you drop the file and move the pointer back to Windows, then follows it briefly.*
+*dev.12 pointer preview · Drag Lighthouse.jpg from Windows into the Seaside folder on your Mac. Drop it and move back to Windows. Your keyboard switches back while the Mac keeps receiving the copy. The original stays on Windows.*
 
-![The pointer drags Lighthouse.jpg into the Seaside folder on the Mac. Mo follows the pointer only as it returns to Windows. The Mac keeps receiving the file, then shows a green check beside the saved copy. The original stays on Windows.](MouseRoam-transfer-v2-en.gif)
+![No cat follows the pointer during the drag or on release. Mo briefly follows it on the way back to Windows (dev.12 preview). The desktop pet is back on Windows while the Mac shows transfer progress, then a green check beside the saved photo.](MouseRoam-transfer-v2-en.gif)
 
-The demo has the desktop pet and cursor locator enabled. In the current dev.11 download, only a ring appears when you cross screens without dragging.
+**The corner pet shows where you can type. Check the Mac for transfer progress.** Both computers have file sharing, the desktop pet and the cursor locator enabled. Drag and drop works in dev.11. Only the dev.12 preview shows Mo following the pointer when you cross back without dragging.
 
 [Try dragging this photo on the website](https://mouseroam.com/guides/transfer-files/)
 

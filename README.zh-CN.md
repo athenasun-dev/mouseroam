@@ -1,16 +1,20 @@
 # MouseRoam
 
-**在可信局域网内，用同一套键鼠操作 Mac 和 Windows 电脑。两台电脑各用自己的屏幕。**
+**一套键鼠，操作 Mac 和 Windows 两台电脑。看哪台电脑的屏幕角落有 Mo 值班，就知道下一行字会打在哪台电脑上。**
+
+两台电脑各用自己的屏幕，连到同一可信局域网。两端都开启键鼠共享、自由控制和桌宠后，一个人用这套键鼠跨屏时，角落里的 Mo 也跟着换班。
 
 [English](README.md) · **[下载 Beta v2.2.0-dev.11](https://github.com/athenasun-dev/mouseroam/releases/tag/v2.2.0-dev.11)** · [官网](https://mouseroam.com/zh-cn/) · [下载状态](https://mouseroam.com/zh-cn/download/)
 
-**dev.12 功能预览** · 当前公开的源码和可下载的 Beta 都是 dev.11，跨屏时仅用光圈提示指针位置。
+**当前源码和下载版 dev.11 已有桌宠 Mo。** 开启「跨屏找鼠标」后，空手跨屏时用光圈标出指针位置。下方两张动图中，指针旁短暂跟随的 Mo 是 **dev.12 功能预览**。
 
-*dev.12 演示｜在 Windows 复制日落时间，回到 Mac 粘贴进「周末计划」。空手跨屏时，Mo 会在指针旁跟一小段。*
+*看右下角的 Mo 换班。在 Windows 复制日落时间，回到 Mac，用同一把键盘粘贴进「周末计划」。*
 
-![dev.12 预览。指针移到 Windows 复制「周六 18:42」，再回到 Mac 粘贴。每次越过屏幕边缘，指针旁都会短暂出现一只跟着移动的小黑猫。常驻 Mo 留在当前屏幕右下角。](MouseRoam-pointer-zh-CN.gif)
+![角落里的 Mo 从 Mac 切到 Windows，复制「周六 18:42」后又回到 Mac，键盘也切回 Mac 粘贴。指针旁短暂出现的小猫是 dev.12 预览。](MouseRoam-pointer-zh-CN.gif)
 
-演示中，两台电脑都开启了键鼠共享、自由控制、文字共享、桌宠和「跨屏找鼠标」。常驻 Mo 随当前操作的电脑切换。指针旁的 Mo 通常跟随约 1.2 秒，点击即收起，拖文件时不出现。图中放大了定位提示，按钮和挥爪仅作演示。
+演示还开启了文字共享和「跨屏找鼠标」。dev.12 的指针提示约 1.2 秒后淡出，点击即收起。图中放大了提示，按钮和挥爪仅作演示。
+
+**试用前先核对共享范围。** 默认工作空间初始开启文字、图片和文件剪贴板共享。即使 Mo 在另一台电脑值班，获准的在线设备也可能收到剪贴板内容。请用无敏感信息的样例。
 
 **在官网试一试**　[拖照片到 Mac](https://mouseroam.com/zh-cn/guides/transfer-files/) · [复制 PDF，粘贴到聊天框](https://mouseroam.com/zh-cn/guides/transfer-files/#attachments) · [翻翻 Mo 的工牌，换只猫值班](https://mouseroam.com/zh-cn/mo/)
 
@@ -39,11 +43,11 @@
 
 ### 跨屏拖放文件
 
-*dev.12 功能预览｜把 Windows 上的灯塔照片拖进 Mac 文件夹，原件留在 Windows。拖文件时 Mo 不跟随，松手后把指针移回 Windows，Mo 才会跟上一小段。*
+*dev.12 指针跟随预览｜把 Windows 上的灯塔照片拖进 Mac 的「去看海」文件夹。松手后把指针移回 Windows，键盘也切回 Windows，Mac 仍在接收。原件留在 Windows。*
 
-![将「灯塔.jpg」从 Windows 拖进 Mac 的「去看海」文件夹。拖动时指针旁只有文件。松手后，Mac 继续接收，指针返回 Windows 时小黑猫短暂跟随。Mac 上的副本出现绿勾，Windows 原件仍在。](MouseRoam-transfer-v2-zh-CN.gif)
+![拖动和松手时指针旁没有猫。空手跨回 Windows 时，指针旁短暂出现 Mo（dev.12 预览）。角落里的 Mo 已回到 Windows，Mac 仍显示接收进度，随后照片副本旁出现绿勾。](MouseRoam-transfer-v2-zh-CN.gif)
 
-图中已开启桌宠和「跨屏找鼠标」。当前可下载的 dev.11 在空手跨屏时仅显示光圈。
+**看角落里的 Mo 确认键盘切到了哪里，看 Mac 上的接收进度确认文件传到哪一步。** 两端已开启文件共享、桌宠和「跨屏找鼠标」。dev.11 也能拖放文件。拖动和松手都不会触发指针跟随，只有 dev.12 预览里空手跨回 Windows 时才会看到跟随的 Mo。
 
 [用官网示例试拖这张照片](https://mouseroam.com/zh-cn/guides/transfer-files/)
 
